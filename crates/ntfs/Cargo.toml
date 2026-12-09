@@ -1,0 +1,5 @@
+[package]
+name = "ntfs"
+version.workspace = true
+edition.workspace = true
+publish = false
