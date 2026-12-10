@@ -6,12 +6,13 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use ntfs_core::{
     BootSector, FileReference, MftRecord, Namespace, ReparseTarget, Runlist, ATTRIBUTE_FILE_NAME,
     BOOT_SECTOR_SIZE,
 };
-use ntfs_win32::RawVolume;
+use ntfs_win32::{RawVolume, Volume};
 
 use crate::error::{Error, Result};
 use crate::usn::UsnEvent;
@@ -77,6 +78,8 @@ pub struct NtfsVolume<R = RawVolume> {
     record_size: usize,
     mft_data_size: u64,
     mft_record_count: u64,
+    mount_points: Vec<PathBuf>,
+    volume_name: Option<PathBuf>,
     /// 懒加载的 `$UpCase` 表，65536 个 UTF-16 大写映射。
     upcase: Option<Vec<u16>>,
 }
@@ -105,8 +108,22 @@ impl NtfsVolume<RawVolume> {
             record_size,
             mft_data_size,
             mft_record_count,
+            mount_points: Vec::new(),
+            volume_name: None,
             upcase: None,
         })
+    }
+
+    /// 使用卷枚举结果打开卷，并保留挂载点和卷 GUID。
+    ///
+    /// 绝对重解析点只有通过这个入口打开时才能判断是否属于当前卷。
+    pub fn open_volume(volume: &Volume) -> Result<Self> {
+        let raw = volume.open_raw()?;
+        let mut ntfs = Self::open(raw)?;
+        ntfs.mount_points = volume.mount_points.clone();
+        ntfs.volume_name = volume.volume_name.clone();
+
+        Ok(ntfs)
     }
 }
 
@@ -130,6 +147,8 @@ impl<R: ReadAt> NtfsVolume<R> {
             record_size,
             mft_data_size,
             mft_record_count,
+            mount_points: Vec::new(),
+            volume_name: None,
             upcase: None,
         })
     }
@@ -190,11 +209,7 @@ impl<R: ReadAt> NtfsVolume<R> {
     /// 只跟随 `SYMLINK_FLAG_RELATIVE` 的符号链接；绝对目标、挂载点和
     /// 跨卷目标返回 `Unsupported`。`max_depth` 限制连续跟随的重解析点数量。
     pub fn lookup_following(&mut self, path: &str, max_depth: usize) -> Result<DirEntry> {
-        let mut pending: Vec<String> = path
-            .split(['\\', '/'])
-            .filter(|component| !component.is_empty())
-            .map(str::to_string)
-            .collect();
+        let mut pending = split_path_components(path);
 
         if pending.is_empty() {
             return Err(Error::InvalidPath {
@@ -256,30 +271,47 @@ impl<R: ReadAt> NtfsVolume<R> {
                 let target = self.reparse_target_of(&entry)?;
                 let is_relative = target.symlink_flags.is_some_and(|flags| flags & 1 != 0);
 
-                if !is_relative
-                    || target.substitute_name.starts_with('\\')
-                    || target.substitute_name.starts_with('/')
-                    || target.substitute_name.as_bytes().get(1) == Some(&b':')
-                {
-                    return Err(Error::Unsupported {
+                let target_components = if is_relative {
+                    if target.substitute_name.starts_with('\\')
+                        || target.substitute_name.starts_with('/')
+                        || target.substitute_name.as_bytes().get(1) == Some(&b':')
+                    {
+                        return Err(Error::Unsupported {
+                            feature: "绝对重解析目标",
+                        });
+                    }
+
+                    let components = split_path_components(&target.substitute_name);
+
+                    if components.is_empty() {
+                        return Err(Error::Unsupported {
+                            feature: "空重解析目标",
+                        });
+                    }
+
+                    components
+                } else {
+                    let components = absolute_target_components(
+                        &target.substitute_name,
+                        &self.mount_points,
+                        self.volume_name.as_ref(),
+                    )
+                    .ok_or(Error::Unsupported {
                         feature: "绝对重解析目标",
-                    });
-                }
+                    })?;
 
-                let mut target_components: Vec<String> = target
-                    .substitute_name
-                    .split(['\\', '/'])
-                    .filter(|component| !component.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                    if components.is_empty() {
+                        return Err(Error::Unsupported {
+                            feature: "空重解析目标",
+                        });
+                    }
 
-                if target_components.is_empty() {
-                    return Err(Error::Unsupported {
-                        feature: "空重解析目标",
-                    });
-                }
+                    current = 5;
+                    current_sequence = None;
+                    components
+                };
 
-                for component in target_components.drain(..).rev() {
+                for component in target_components.into_iter().rev() {
                     pending.push(component);
                 }
 
@@ -497,6 +529,66 @@ impl<R: ReadAt> NtfsVolume<R> {
     }
 }
 
+fn split_path_components(path: &str) -> Vec<String> {
+    path.split(['\\', '/'])
+        .filter(|component| !component.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn absolute_target_components(
+    target: &str,
+    mount_points: &[PathBuf],
+    volume_name: Option<&PathBuf>,
+) -> Option<Vec<String>> {
+    let target = target.replace('/', "\\");
+    let target = target
+        .strip_prefix("\\\\?\\")
+        .or_else(|| target.strip_prefix("\\??\\"))
+        .unwrap_or(&target);
+
+    if let Some(volume_name) = volume_name {
+        let volume_name = volume_name.to_string_lossy().replace('/', "\\");
+        let volume_name = volume_name
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&volume_name);
+
+        if starts_with_ignore_ascii_case(target, volume_name) {
+            return Some(split_path_components(&target[volume_name.len()..]));
+        }
+    }
+
+    let mut best = None;
+
+    for mount in mount_points {
+        let mount = mount.to_string_lossy().replace('/', "\\");
+
+        if starts_with_ignore_ascii_case(target, &mount)
+            && best.is_none_or(|length| mount.len() > length)
+        {
+            best = Some(mount.len());
+        }
+    }
+
+    if let Some(length) = best {
+        return Some(split_path_components(&target[length..]));
+    }
+
+    if target.starts_with("\\\\") {
+        return None;
+    }
+
+    target
+        .strip_prefix('\\')
+        .map(split_path_components)
+}
+
 fn file_name_of_record(record: &MftRecord<'_>) -> Result<(String, FileReference)> {
     let mut chosen = None;
     let mut fallback = None;
@@ -550,8 +642,9 @@ fn upcase_cmp(table: &[u16], left: &str, right: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
+    use std::path::PathBuf;
 
-    use super::upcase_cmp;
+    use super::{absolute_target_components, upcase_cmp};
 
     #[test]
     fn upcase_comparison_uses_table() {
@@ -569,5 +662,38 @@ mod tests {
         );
         assert_eq!(upcase_cmp(&table, "abc", "abd"), Ordering::Less);
         assert_eq!(upcase_cmp(&table, "abd", "abc"), Ordering::Greater);
+    }
+
+    #[test]
+    fn normalizes_absolute_reparse_targets() {
+        let mounts = vec![PathBuf::from("C:\\"), PathBuf::from("C:\\Mount\\")];
+        let volume = Some(PathBuf::from("\\\\?\\Volume{ABC}\\"));
+
+        let components =
+            |target: &str| absolute_target_components(target, &mounts, volume.as_ref());
+
+        assert_eq!(
+            components("\\??\\C:\\foo\\bar"),
+            Some(vec!["foo".to_string(), "bar".to_string()])
+        );
+        assert_eq!(
+            components("\\\\?\\C:\\foo"),
+            Some(vec!["foo".to_string()])
+        );
+        assert_eq!(
+            components("C:\\Mount\\file"),
+            Some(vec!["file".to_string()])
+        );
+        assert_eq!(
+            components("\\??\\volume{abc}\\file"),
+            Some(vec!["file".to_string()])
+        );
+        assert_eq!(
+            components("\\Windows"),
+            Some(vec!["Windows".to_string()])
+        );
+        assert_eq!(components("D:\\file"), None);
+        assert_eq!(components("file"), None);
+        assert_eq!(components("\\\\server\\share\\file"), None);
     }
 }
