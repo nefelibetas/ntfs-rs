@@ -1,5 +1,4 @@
 use std::fmt;
-
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_JOURNAL_NOT_ACTIVE, ERROR_NOT_READY, ERROR_NOT_SUPPORTED,
 };
