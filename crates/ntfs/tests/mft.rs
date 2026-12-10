@@ -93,6 +93,15 @@ fn opens_system_volume_and_reads_mft() {
 
     let entries = ntfs.list_directory(5).expect("枚举根目录失败");
     assert!(!entries.is_empty(), "根目录不应为空");
+
+    let root_reference = FileReference {
+        record_number: 5,
+        sequence_number: root.header().sequence_number,
+    };
+    let entries_at = ntfs
+        .list_directory_at(root_reference)
+        .expect("按引用枚举根目录失败");
+    assert_eq!(entries_at.len(), entries.len());
     assert!(
         entries.iter().all(|entry| !entry.name.is_empty()),
         "目录项名称不应为空"
@@ -188,6 +197,11 @@ fn opens_system_volume_and_reads_mft() {
         let query = relative.to_string_lossy().replace('/', "\\");
         let entry = ntfs.lookup(&query).expect("多级目录查找失败");
         assert!(entry.is_directory(), "crate 目录应为目录");
+
+        let listed = ntfs
+            .list_directory_path(&query)
+            .expect("按路径枚举 crate 目录失败");
+        assert!(!listed.is_empty(), "crate 目录不应为空");
 
         let resolved = ntfs
             .resolve_path(entry.file_reference)

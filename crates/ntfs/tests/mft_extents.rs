@@ -52,7 +52,7 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn boot() -> BootSector {
+fn boot_bytes() -> [u8; SECTOR_SIZE] {
     let mut bytes = [0u8; SECTOR_SIZE];
 
     bytes[3..11].copy_from_slice(b"NTFS    ");
@@ -65,7 +65,11 @@ fn boot() -> BootSector {
     bytes[0x41] = 8;
     put_u64(&mut bytes, 0x48, 0x1122_3344_5566_7788);
 
-    BootSector::parse(&bytes).expect("测试引导扇区应能解析")
+    bytes
+}
+
+fn boot() -> BootSector {
+    BootSector::parse(&boot_bytes()).expect("测试引导扇区应能解析")
 }
 
 fn non_resident_data(
@@ -174,6 +178,7 @@ fn install_base_record(image: &mut [u8], record: &[u8], index: u64) {
 
 fn image() -> Vec<u8> {
     let mut data = vec![0u8; TOTAL_SECTORS * SECTOR_SIZE];
+    data[..SECTOR_SIZE].copy_from_slice(&boot_bytes());
 
     let list_value = [
         list_entry(0, 0, 1),
@@ -238,4 +243,15 @@ fn bootstraps_segmented_mft() {
     let record = MftRecord::parse(&record_bytes).expect("解析扩展 MFT 记录失败");
 
     assert_eq!(record.header().record_number, TEST_RECORD as u32);
+}
+
+#[test]
+fn opens_boot_from_reader() {
+    let volume = NtfsVolume::open_reader(MemoryImage { data: image() })
+        .expect("从读取器打开合成卷失败");
+
+    assert_eq!(
+        volume.mft_record_count(),
+        MFT_DATA_SIZE / RECORD_SIZE as u64
+    );
 }
