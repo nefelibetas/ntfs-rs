@@ -107,6 +107,11 @@ fn opens_system_volume_and_reads_mft() {
     let boot_entry = ntfs.lookup("$Boot").expect("查找 $Boot 失败");
     assert!(!boot_entry.is_directory());
 
+    let followed = ntfs
+        .lookup_following("$Boot", 0)
+        .expect("无重解析点时跟随查找失败");
+    assert_eq!(followed.file_reference, boot_entry.file_reference);
+
     let mut signature = [0u8; 8];
     let read = ntfs
         .read_file_range(&boot_entry, 3, &mut signature)
