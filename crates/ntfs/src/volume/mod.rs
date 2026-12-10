@@ -27,6 +27,7 @@ pub use data::DataStream;
 pub use mft::{
     MftIter, MftRecordBuffer, RecoveryCandidate, RecoveryEntry, RecoveryStatus,
 };
+pub use scan::{LogPageKind, LOG_PAGE_SIZE};
 
 use mft::{bootstrap, validate_geometry};
 

@@ -13,6 +13,6 @@ pub use file::{DataStreamInfo, FileInfo, FileNameInfo, ReparsePointInfo, VolumeI
 pub use ntfs_core::{Bitmap, FileReference, ReparseTarget};
 pub use usn::{UsnBatch, UsnEvent};
 pub use volume::{
-    DataStream, DirEntry, MftIter, MftRecordBuffer, NtfsVolume, ReadAt, RecoveryCandidate,
-    RecoveryEntry, RecoveryStatus,
+    DataStream, DirEntry, LogPageKind, MftIter, MftRecordBuffer, NtfsVolume, ReadAt,
+    RecoveryCandidate, RecoveryEntry, RecoveryStatus, LOG_PAGE_SIZE,
 };

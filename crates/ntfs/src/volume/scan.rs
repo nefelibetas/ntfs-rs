@@ -7,7 +7,52 @@ use crate::usn::{UsnBatch, UsnEvent};
 
 use super::{NtfsVolume, ReadAt, RecoveryStatus};
 
+/// `$LogFile` 页面大小。
+pub const LOG_PAGE_SIZE: usize = 4096;
+
+/// `$LogFile` 页面类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogPageKind {
+    Restart,
+    Record,
+}
+
 impl<R: ReadAt> NtfsVolume<R> {
+    /// 扫描 `$LogFile` 的 4 KiB 页面。
+    ///
+    /// 回调收到页面偏移、类型和原始页面字节；只识别 `RSTR` 和 `RCRD`。
+    pub fn scan_log_pages<F>(&mut self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(&mut NtfsVolume<R>, u64, LogPageKind, &[u8]) -> Result<()>,
+    {
+        let stream = self.open_log_file()?;
+        let size = stream.size();
+        let mut offset = 0u64;
+        let mut page = vec![0u8; LOG_PAGE_SIZE];
+
+        while offset.saturating_add(LOG_PAGE_SIZE as u64) <= size {
+            let read = stream.read(self, offset, &mut page)?;
+
+            if read < LOG_PAGE_SIZE {
+                break;
+            }
+
+            let kind = match &page[..4] {
+                b"RSTR" => Some(LogPageKind::Restart),
+                b"RCRD" => Some(LogPageKind::Record),
+                _ => None,
+            };
+
+            if let Some(kind) = kind {
+                visit(self, offset, kind, &page)?;
+            }
+
+            offset += LOG_PAGE_SIZE as u64;
+        }
+
+        Ok(())
+    }
+
     /// 按 USN 事件的文件引用读取当前文件信息。
     ///
     /// 事件可能指向已删除或已复用的记录；序列号不匹配时返回

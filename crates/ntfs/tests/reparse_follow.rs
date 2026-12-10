@@ -1,6 +1,6 @@
 //! 合成镜像验证相对符号链接的路径跟随。
 
-use ntfs::{Error, NtfsVolume, ReadAt, UsnEvent};
+use ntfs::{Error, LogPageKind, NtfsVolume, ReadAt, UsnEvent};
 use ntfs_core::{
     BootSector, FileId, FileReference, ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ROOT,
     ATTRIBUTE_REPARSE_POINT,
@@ -23,6 +23,12 @@ const BITMAP_RECORD: u64 = 6;
 const DELETED_DATA_LCN: u64 = 150;
 const DELETED_DATA_CLUSTERS: u8 = 1;
 const DELETED_DATA_SIZE: u64 = CLUSTER_SIZE as u64;
+const INDX_LCN: u64 = 200;
+const INDX_RECORD: u64 = 24;
+const LOG_LCN: u64 = 210;
+const LOG_CLUSTERS: u8 = 16;
+const LOG_DATA_SIZE: u64 = LOG_CLUSTERS as u64 * CLUSTER_SIZE as u64;
+const LOG_PAGE_SIZE: usize = 4096;
 
 struct MemoryImage {
     data: Vec<u8>,
@@ -270,10 +276,78 @@ fn install_record(image: &mut [u8], record_number: u64, record: &[u8]) {
     image[offset..offset + RECORD_SIZE].copy_from_slice(record);
 }
 
+fn log_file_data() -> Vec<u8> {
+    let runlist = [0x21, LOG_CLUSTERS, LOG_LCN as u8, 0x00, 0x00];
+    let length = (0x40 + runlist.len()).next_multiple_of(8);
+    let mut attribute = vec![0u8; length];
+
+    put_u32(&mut attribute, 0x00, ATTRIBUTE_DATA);
+    put_u32(&mut attribute, 0x04, length as u32);
+    attribute[0x08] = 1;
+    put_u16(&mut attribute, 0x0E, 1);
+    put_u64(&mut attribute, 0x10, 0);
+    put_u64(&mut attribute, 0x18, (LOG_CLUSTERS - 1) as u64);
+    put_u16(&mut attribute, 0x20, 0x40);
+    put_u64(&mut attribute, 0x28, LOG_DATA_SIZE);
+    put_u64(&mut attribute, 0x30, LOG_DATA_SIZE);
+    put_u64(&mut attribute, 0x38, LOG_DATA_SIZE);
+    put_u64(&mut attribute, 0x40, 0);
+    attribute[0x40..0x40 + runlist.len()].copy_from_slice(&runlist);
+
+    attribute
+}
+
+fn build_indx_block() -> Vec<u8> {
+    let key = file_name_value("indx-test", 0);
+    let entries = [
+        index_entry(
+            FileReference {
+                record_number: INDX_RECORD,
+                sequence_number: SEQUENCE,
+            },
+            &key,
+            0,
+        ),
+        index_entry(FileReference::default(), &[], 0x0002),
+    ]
+    .concat();
+    let mut block = vec![0u8; 4096];
+
+    block[..4].copy_from_slice(b"INDX");
+    put_u16(&mut block, 0x04, 0x28);
+    put_u16(&mut block, 0x06, 9);
+    put_u64(&mut block, 0x10, 0);
+
+    let entries_offset = 0x28usize;
+    let index_length = entries_offset + entries.len();
+    put_u32(&mut block, 0x18, entries_offset as u32);
+    put_u32(&mut block, 0x1C, index_length as u32);
+    put_u32(&mut block, 0x20, (4096 - 0x18) as u32);
+    put_u32(&mut block, 0x24, 0);
+
+    put_u16(&mut block, 0x28, 0xAAAA);
+    for index in 0..8 {
+        put_u16(&mut block, 0x2A + index * 2, 0x1111);
+    }
+    for sector in 0..8 {
+        put_u16(&mut block, (sector + 1) * SECTOR_SIZE - 2, 0xAAAA);
+    }
+
+    let entries_start = 0x18 + entries_offset;
+    block[entries_start..entries_start + entries.len()].copy_from_slice(&entries);
+
+    block
+}
+
 fn image_with_reparse(substitute: &str, flags: u32) -> Vec<u8> {
     let mut data = vec![0u8; TOTAL_SECTORS * SECTOR_SIZE];
 
     install_record(&mut data, 0, &build_record(0, 1, &[mft_data_attribute()]));
+    install_record(
+        &mut data,
+        2,
+        &build_record(2, 1, &[log_file_data()]),
+    );
     install_record(
         &mut data,
         BITMAP_RECORD,
@@ -349,6 +423,13 @@ fn image_with_reparse(substitute: &str, flags: u32) -> Vec<u8> {
 
     let deleted_data_offset = DELETED_DATA_LCN as usize * CLUSTER_SIZE;
     data[deleted_data_offset..deleted_data_offset + DELETED_DATA_SIZE as usize].fill(0xAB);
+
+    let indx_offset = INDX_LCN as usize * CLUSTER_SIZE;
+    data[indx_offset..indx_offset + 4096].copy_from_slice(&build_indx_block());
+
+    let log_offset = LOG_LCN as usize * CLUSTER_SIZE;
+    data[log_offset..log_offset + 4].copy_from_slice(b"RSTR");
+    data[log_offset + LOG_PAGE_SIZE..log_offset + LOG_PAGE_SIZE + 4].copy_from_slice(b"RCRD");
 
     data
 }
@@ -514,6 +595,24 @@ fn recovers_nonresident_deleted_data() {
 }
 
 #[test]
+fn scans_log_pages() {
+    let boot = boot();
+    let mut volume = NtfsVolume::open_with_boot(MemoryImage { data: image() }, boot)
+        .expect("打开合成卷失败");
+    let mut pages = Vec::new();
+
+    volume
+        .scan_log_pages(|_volume, offset, kind, _bytes| {
+            pages.push((offset, kind));
+            Ok(())
+        })
+        .expect("扫描 $LogFile 页面失败");
+
+    assert!(pages.contains(&(0, LogPageKind::Restart)));
+    assert!(pages.contains(&(LOG_PAGE_SIZE as u64, LogPageKind::Record)));
+}
+
+#[test]
 fn scans_raw_magic() {
     let boot = boot();
     let mut volume = NtfsVolume::open_with_boot(MemoryImage { data: image() }, boot)
@@ -551,4 +650,19 @@ fn scans_raw_magic() {
 
     assert!(records.contains(&mft_offset));
     assert!(records.contains(&(mft_offset + LINK_RECORD * RECORD_SIZE as u64)));
+
+    let mut index_blocks = Vec::new();
+    volume
+        .scan_raw_index_blocks(
+            0,
+            (TOTAL_SECTORS * SECTOR_SIZE) as u64,
+            |_volume, offset, bytes| {
+                assert_eq!(&bytes[..4], b"INDX");
+                index_blocks.push(offset);
+                Ok(())
+            },
+        )
+        .expect("原始 INDX 雕刻失败");
+
+    assert!(index_blocks.contains(&(INDX_LCN * CLUSTER_SIZE as u64)));
 }
