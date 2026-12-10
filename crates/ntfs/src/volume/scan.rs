@@ -1,10 +1,37 @@
 use ntfs_core::UsnRecordIter;
 use ntfs_win32::{RawVolume, UsnCursor, UsnReadOptions};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::file::FileInfo;
 use crate::usn::{UsnBatch, UsnEvent};
 
-use super::NtfsVolume;
+use super::{NtfsVolume, ReadAt, RecoveryStatus};
+
+impl<R: ReadAt> NtfsVolume<R> {
+    /// 按 USN 事件的文件引用读取当前文件信息。
+    ///
+    /// 事件可能指向已删除或已复用的记录；序列号不匹配时返回
+    /// `StaleReference`。
+    pub fn usn_event_info(&mut self, event: &UsnEvent) -> Result<FileInfo> {
+        let reference = event.file_reference().ok_or(Error::Unsupported {
+            feature: "128 位 USN 文件 ID",
+        })?;
+
+        self.file_info_at(reference)
+    }
+
+    /// 按 USN 事件的文件引用计算恢复簇占用状态。
+    pub fn usn_event_recovery_status(
+        &mut self,
+        event: &UsnEvent,
+    ) -> Result<RecoveryStatus> {
+        let reference = event.file_reference().ok_or(Error::Unsupported {
+            feature: "128 位 USN 文件 ID",
+        })?;
+
+        self.recovery_status(reference)
+    }
+}
 
 impl NtfsVolume<RawVolume> {
     /// 查询当前卷的 USN 日志元数据。

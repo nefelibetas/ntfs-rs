@@ -1,8 +1,8 @@
 //! 合成镜像验证相对符号链接的路径跟随。
 
-use ntfs::{Error, NtfsVolume, ReadAt};
+use ntfs::{Error, NtfsVolume, ReadAt, UsnEvent};
 use ntfs_core::{
-    BootSector, FileReference, ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ROOT,
+    BootSector, FileId, FileReference, ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ROOT,
     ATTRIBUTE_REPARSE_POINT,
 };
 
@@ -439,6 +439,41 @@ fn scans_deleted_record_and_reads_data() {
         .expect("读取删除记录数据失败");
 
     assert_eq!(recovered, b"deleted data");
+}
+
+#[test]
+fn maps_usn_event_to_file_info() {
+    let boot = boot();
+    let mut volume = NtfsVolume::open_with_boot(MemoryImage { data: image() }, boot)
+        .expect("打开合成卷失败");
+
+    let reference = FileReference {
+        record_number: DELETED_RECORD,
+        sequence_number: SEQUENCE,
+    };
+    let parent = FileReference {
+        record_number: ROOT_RECORD,
+        sequence_number: SEQUENCE,
+    };
+    let event = UsnEvent {
+        usn: 0,
+        timestamp: 0,
+        reason: 0,
+        file_id: FileId::from_u64(reference.to_raw()),
+        parent_file_id: FileId::from_u64(parent.to_raw()),
+        name: "deleted.bin".to_string(),
+        file_attributes: 0,
+    };
+
+    let info = volume
+        .usn_event_info(&event)
+        .expect("USN 事件映射文件信息失败");
+    assert_eq!(info.data_size, b"deleted data".len() as u64);
+
+    let status = volume
+        .usn_event_recovery_status(&event)
+        .expect("USN 事件映射恢复状态失败");
+    assert!(status.resident);
 }
 
 #[test]
