@@ -903,6 +903,30 @@ impl<R: ReadAt> NtfsVolume<R> {
         };
         check_data_flags(flags)?;
 
+        if flags & 0x0001 != 0 {
+            let ResolvedStream::NonResident {
+                runs,
+                data_size,
+                initialized_size,
+                compression_unit,
+                ..
+            } = stream
+            else {
+                return Err(Error::Unsupported {
+                    feature: "驻留的压缩 $DATA",
+                });
+            };
+
+            return self.read_compressed_stream(
+                &runs,
+                data_size,
+                initialized_size,
+                compression_unit,
+                offset,
+                buf,
+            );
+        }
+
         let bytes_per_cluster = self.boot.bytes_per_cluster as u64;
 
         match stream {
@@ -955,6 +979,188 @@ impl<R: ReadAt> NtfsVolume<R> {
                 Ok(len)
             }
         }
+    }
+
+    fn read_compressed_stream(
+        &mut self,
+        runs: &Runlist,
+        data_size: u64,
+        initialized_size: u64,
+        compression_unit: u16,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        let cluster_size = self.boot.bytes_per_cluster as u64;
+
+        if compression_unit == 0 || compression_unit > 16 {
+            return Err(Error::Unsupported {
+                feature: "异常压缩单元大小",
+            });
+        }
+
+        let cu_clusters = 1u64 << compression_unit;
+        let cu_bytes = cu_clusters
+            .checked_mul(cluster_size)
+            .ok_or(Error::Overflow {
+                context: "compression unit size",
+            })?;
+
+        let mut written = 0usize;
+        let mut current = offset;
+
+        while written < buf.len() && current < data_size {
+            let cu_index = current / cu_bytes;
+            let cu_start = cu_index.checked_mul(cu_bytes).ok_or(Error::Overflow {
+                context: "compression unit start",
+            })?;
+            let cu_offset = current - cu_start;
+            let cu_logical_len = (data_size - cu_start).min(cu_bytes);
+
+            let cu_cluster_count = cu_logical_len
+                .checked_add(cluster_size - 1)
+                .ok_or(Error::Overflow {
+                    context: "compression unit clusters",
+                })?
+                / cluster_size;
+            let cu_start_vcn = cu_index.checked_mul(cu_clusters).ok_or(Error::Overflow {
+                context: "compression unit VCN",
+            })?;
+            let cu_end_vcn = cu_start_vcn
+                .checked_add(cu_cluster_count)
+                .ok_or(Error::Overflow {
+                    context: "compression unit VCN",
+                })?;
+
+            let cu_remaining =
+                usize::try_from(cu_logical_len - cu_offset).map_err(|_| Error::Unsupported {
+                    feature: "压缩单元过大",
+                })?;
+            let chunk = (buf.len() - written).min(cu_remaining);
+
+            let initialized_available = initialized_size.saturating_sub(current);
+            let initialized_chunk = (chunk as u64).min(initialized_available) as usize;
+
+            let mut segments: Vec<(u64, u64)> = Vec::new();
+            let mut allocated_clusters = 0u64;
+            let mut vcn = cu_start_vcn;
+
+            while vcn < cu_end_vcn {
+                let run = runs.find_run(vcn).ok_or(Error::MissingRun { vcn })?;
+                let run_end = run.vcn.checked_add(run.clusters).ok_or(Error::Overflow {
+                    context: "compressed run end",
+                })?;
+                let segment_end = run_end.min(cu_end_vcn);
+                let clusters = segment_end - vcn;
+
+                if let Some(lcn) = run.lcn {
+                    let run_offset = vcn - run.vcn;
+                    let disk_lcn = lcn.checked_add(run_offset).ok_or(Error::Overflow {
+                        context: "compressed run LCN",
+                    })?;
+                    let disk_offset = disk_lcn
+                        .checked_mul(cluster_size)
+                        .ok_or(Error::Overflow {
+                            context: "compressed run offset",
+                        })?;
+
+                    segments.push((disk_offset, clusters));
+                    allocated_clusters = allocated_clusters
+                        .checked_add(clusters)
+                        .ok_or(Error::Overflow {
+                            context: "compressed clusters",
+                        })?;
+                }
+
+                vcn = segment_end;
+            }
+
+            if initialized_chunk == 0 {
+                buf[written..written + chunk].fill(0);
+                written += chunk;
+                current += chunk as u64;
+                continue;
+            }
+
+            if allocated_clusters == 0 {
+                buf[written..written + chunk].fill(0);
+            } else if allocated_clusters == cu_cluster_count {
+                read_stream(
+                    &mut self.reader,
+                    runs,
+                    cluster_size,
+                    current,
+                    &mut buf[written..written + initialized_chunk],
+                )?;
+
+                if initialized_chunk < chunk {
+                    buf[written + initialized_chunk..written + chunk].fill(0);
+                }
+            } else if allocated_clusters < cu_cluster_count {
+                let compressed_len =
+                    usize::try_from(allocated_clusters * cluster_size).map_err(|_| {
+                        Error::Unsupported {
+                            feature: "压缩单元过大",
+                        }
+                    })?;
+                let mut compressed = vec![0u8; compressed_len];
+                let mut compressed_offset = 0usize;
+
+                for (disk_offset, clusters) in segments {
+                    let len =
+                        usize::try_from(clusters * cluster_size).map_err(|_| {
+                            Error::Unsupported {
+                                feature: "压缩段过大",
+                            }
+                        })?;
+                    let end = compressed_offset.checked_add(len).ok_or(Error::Overflow {
+                        context: "compressed buffer",
+                    })?;
+
+                    self.reader
+                        .read_exact_at(disk_offset, &mut compressed[compressed_offset..end])?;
+                    compressed_offset = end;
+                }
+
+                let cu_len = usize::try_from(cu_logical_len).map_err(|_| {
+                    Error::Unsupported {
+                        feature: "压缩单元过大",
+                    }
+                })?;
+                let decompressed = ntfs_core::lznt1_decompress(&compressed, cu_len)?;
+                let source_start =
+                    usize::try_from(cu_offset).map_err(|_| Error::Unsupported {
+                        feature: "压缩单元过大",
+                    })?;
+                let source_end =
+                    source_start
+                        .checked_add(initialized_chunk)
+                        .ok_or(Error::Overflow {
+                            context: "decompressed buffer",
+                        })?;
+
+                if source_end > decompressed.len() {
+                    return Err(Error::InconsistentGeometry {
+                        field: "decompressed compression unit",
+                    });
+                }
+
+                buf[written..written + initialized_chunk]
+                    .copy_from_slice(&decompressed[source_start..source_end]);
+
+                if initialized_chunk < chunk {
+                    buf[written + initialized_chunk..written + chunk].fill(0);
+                }
+            } else {
+                return Err(Error::InconsistentGeometry {
+                    field: "compressed unit clusters",
+                });
+            }
+
+            written += chunk;
+            current += chunk as u64;
+        }
+
+        Ok(written)
     }
 }
 
@@ -1281,6 +1487,7 @@ enum ResolvedStream {
         data_size: u64,
         allocated_size: u64,
         initialized_size: u64,
+        compression_unit: u16,
         flags: u16,
     },
 }
@@ -1300,13 +1507,19 @@ fn merge_non_resident(mut attributes: Vec<ResolvedAttribute>) -> Result<Resolved
         });
     }
 
-    let (data_size, allocated_size, initialized_size) = match first.data {
+    let (data_size, allocated_size, initialized_size, compression_unit) = match first.data {
         AttributeData::NonResident {
             data_size,
             allocated_size,
             initialized_size,
+            compression_unit,
             ..
-        } => (data_size, allocated_size, initialized_size),
+        } => (
+            data_size,
+            allocated_size,
+            initialized_size,
+            compression_unit,
+        ),
         _ => {
             return Err(Error::InconsistentGeometry {
                 field: "attribute extent type",
@@ -1323,6 +1536,23 @@ fn merge_non_resident(mut attributes: Vec<ResolvedAttribute>) -> Result<Resolved
             });
         }
 
+        let extent_compression_unit = match attribute.data {
+            AttributeData::NonResident {
+                compression_unit, ..
+            } => compression_unit,
+            _ => {
+                return Err(Error::InconsistentGeometry {
+                    field: "attribute extent type",
+                });
+            }
+        };
+
+        if extent_compression_unit != compression_unit {
+            return Err(Error::InconsistentGeometry {
+                field: "attribute extent compression unit",
+            });
+        }
+
         let runs = attribute.runs.ok_or(Error::InconsistentGeometry {
             field: "attribute extent runlist",
         })?;
@@ -1336,6 +1566,7 @@ fn merge_non_resident(mut attributes: Vec<ResolvedAttribute>) -> Result<Resolved
         data_size,
         allocated_size,
         initialized_size,
+        compression_unit,
         flags,
     })
 }
@@ -1352,10 +1583,6 @@ fn name_matches(name: &[u8], candidates: &[&[u8]]) -> bool {
 }
 
 fn check_data_flags(flags: u16) -> Result<()> {
-    if flags & 0x0001 != 0 {
-        return Err(Error::Unsupported { feature: "压缩文件" });
-    }
-
     if flags & 0x4000 != 0 {
         return Err(Error::Unsupported { feature: "加密文件" });
     }

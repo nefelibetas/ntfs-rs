@@ -19,6 +19,7 @@ mod error;
 mod filename;
 mod fixup;
 mod index;
+mod lznt1;
 mod record;
 mod reparse;
 mod runlist;
@@ -41,6 +42,7 @@ pub use fixup::apply_fixup;
 pub use index::{
     IndexEntry, IndexEntryIter, IndexRoot, IndxBlock, INDEX_ENTRY_END, INDEX_ENTRY_NODE,
 };
+pub use lznt1::lznt1_decompress;
 pub use record::{MftRecord, RecordHeader, FILE_RECORD_HEADER_SIZE};
 pub use reparse::{
     ReparsePoint, ReparseTarget, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
