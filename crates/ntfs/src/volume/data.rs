@@ -65,6 +65,25 @@ impl<R: ReadAt> NtfsVolume<R> {
         self.read_entry_stream_all(&entry, &encoded)
     }
 
+    /// 按 MFT 记录号打开无名 `$DATA` 流。
+    ///
+    /// 适合 `$LogFile`、`$Secure` 等系统文件；不做 in-use 检查。
+    pub fn open_record_data_stream(&mut self, record_number: u64) -> Result<DataStream> {
+        let record_bytes = self.read_mft_record(record_number)?;
+        let record = MftRecord::parse(&record_bytes)?;
+        let reference = FileReference {
+            record_number,
+            sequence_number: record.header().sequence_number,
+        };
+
+        self.open_data_stream_at(reference)
+    }
+
+    /// 打开 `$LogFile` 的无名 `$DATA` 流。
+    pub fn open_log_file(&mut self) -> Result<DataStream> {
+        self.open_record_data_stream(2)
+    }
+
     /// 读取 `$Bitmap` 的原始字节。
     ///
     /// 每个簇对应 1 bit，低位在前。调用方可以用 `ntfs_core::Bitmap`

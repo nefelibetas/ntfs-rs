@@ -512,3 +512,43 @@ fn recovers_nonresident_deleted_data() {
     assert_eq!(recovered.len(), DELETED_DATA_SIZE as usize);
     assert!(recovered.iter().all(|byte| *byte == 0xAB));
 }
+
+#[test]
+fn scans_raw_magic() {
+    let boot = boot();
+    let mut volume = NtfsVolume::open_with_boot(MemoryImage { data: image() }, boot)
+        .expect("打开合成卷失败");
+    let mut hits = Vec::new();
+
+    volume
+        .scan_raw_magic(
+            0,
+            (TOTAL_SECTORS * SECTOR_SIZE) as u64,
+            b"FILE",
+            |_volume, offset| {
+                hits.push(offset);
+                Ok(())
+            },
+        )
+        .expect("原始签名扫描失败");
+
+    let mft_offset = MFT_LCN * CLUSTER_SIZE as u64;
+    assert!(hits.contains(&mft_offset));
+    assert!(hits.contains(&(mft_offset + LINK_RECORD * RECORD_SIZE as u64)));
+
+    let mut records = Vec::new();
+    volume
+        .scan_raw_file_records(
+            0,
+            (TOTAL_SECTORS * SECTOR_SIZE) as u64,
+            |_volume, offset, bytes| {
+                assert_eq!(&bytes[..4], b"FILE");
+                records.push(offset);
+                Ok(())
+            },
+        )
+        .expect("原始 FILE 雕刻失败");
+
+    assert!(records.contains(&mft_offset));
+    assert!(records.contains(&(mft_offset + LINK_RECORD * RECORD_SIZE as u64)));
+}

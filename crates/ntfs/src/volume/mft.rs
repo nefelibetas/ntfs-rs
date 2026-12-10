@@ -226,6 +226,36 @@ impl<R: ReadAt> NtfsVolume<R> {
 
         Ok(())
     }
+
+    /// 扫描 MFT 原始记录，不应用 USA fixup。
+    ///
+    /// 适合损坏记录的恢复扫描；单条记录读取失败会跳过。
+    pub fn scan_mft_raw<F>(&mut self, visit: F) -> Result<()>
+    where
+        F: FnMut(&mut NtfsVolume<R>, u64, &[u8]) -> Result<()>,
+    {
+        self.scan_mft_raw_range(0, self.mft_record_count, visit)
+    }
+
+    /// 扫描指定范围的原始 MFT 记录。
+    pub fn scan_mft_raw_range<F>(&mut self, start: u64, end: u64, mut visit: F) -> Result<()>
+    where
+        F: FnMut(&mut NtfsVolume<R>, u64, &[u8]) -> Result<()>,
+    {
+        let end = end.min(self.mft_record_count);
+        let start = start.min(end);
+
+        for index in start..end {
+            let bytes = match self.read_mft_record_raw(index) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+
+            visit(self, index, &bytes)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// 一条未使用 MFT 记录对应的候选恢复项。

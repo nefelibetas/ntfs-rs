@@ -97,6 +97,23 @@ fn opens_system_volume_and_reads_mft() {
     .expect("扫描 MFT 前四条记录失败");
     assert!(scanned >= 2, "MFT 扫描回调执行次数异常");
 
+    let mut raw_scanned = 0usize;
+    ntfs.scan_mft_raw_range(0, 4, |volume, _index, bytes| {
+        assert_eq!(bytes.len(), volume.record_size());
+        raw_scanned += 1;
+        Ok(())
+    })
+    .expect("扫描原始 MFT 前四条记录失败");
+    assert!(raw_scanned >= 2, "原始 MFT 扫描回调执行次数异常");
+
+    let log_file = ntfs.open_log_file().expect("打开 $LogFile 失败");
+    assert!(log_file.size() > 0);
+
+    let mut raw_signature = [0u8; 8];
+    ntfs.read_raw_at(3, &mut raw_signature)
+        .expect("读取原始卷引导签名失败");
+    assert_eq!(&raw_signature, b"NTFS    ");
+
     let mut records = ntfs.iter_mft_range(0, 2);
     assert_eq!(records.len(), 2);
 

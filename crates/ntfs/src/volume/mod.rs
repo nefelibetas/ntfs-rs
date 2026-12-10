@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use ntfs_core::{
-    BootSector, FileReference, MftRecord, Namespace, ReparseTarget, Runlist, ATTRIBUTE_FILE_NAME,
-    BOOT_SECTOR_SIZE,
+    apply_fixup, BootSector, FileReference, IndxBlock, MftRecord, Namespace, ReparseTarget,
+    Runlist, ATTRIBUTE_FILE_NAME, BOOT_SECTOR_SIZE,
 };
 use ntfs_win32::{RawVolume, Volume};
 
@@ -178,6 +178,158 @@ impl<R: ReadAt> NtfsVolume<R> {
     pub fn record_size(&self) -> usize {
         self.record_size
     }
+
+    /// 读取卷的原始字节，不经过 NTFS 运行列表。
+    ///
+    /// 用于 `$LogFile` 原始扫描或特征雕刻；库不会缓存或修改卷。
+    pub fn read_raw_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.reader.read_exact_at(offset, buf)?;
+        Ok(())
+    }
+
+    /// 在原始卷区间内扫描字节签名。
+    ///
+    /// 回调收到命中偏移，可以通过 `read_raw_at` 读取完整结构。
+    /// 内部按 1 MiB 分块并保留跨块重叠，适合查找 `FILE`、`INDX`、
+    /// `RSTR`、`RCRD` 等签名的雕刻入口。
+    pub fn scan_raw_magic<F>(
+        &mut self,
+        start: u64,
+        end: u64,
+        magic: &[u8],
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut NtfsVolume<R>, u64) -> Result<()>,
+    {
+        const CHUNK: usize = 1024 * 1024;
+
+        if magic.is_empty() || magic.len() > CHUNK {
+            return Err(Error::Unsupported {
+                feature: "原始扫描签名长度",
+            });
+        }
+
+        let volume_end = self
+            .boot
+            .total_sectors
+            .saturating_mul(self.boot.bytes_per_sector as u64);
+        let end = end.min(volume_end);
+        let start = start.min(end);
+
+        if start == end {
+            return Ok(());
+        }
+
+        let mut prefix = Vec::new();
+        let mut offset = start;
+
+        while offset < end {
+            let len = usize::try_from(end - offset)
+                .unwrap_or(usize::MAX)
+                .min(CHUNK);
+            let mut buffer = vec![0u8; prefix.len() + len];
+            buffer[..prefix.len()].copy_from_slice(&prefix);
+            self.read_raw_at(offset, &mut buffer[prefix.len()..])?;
+
+            let base = offset - prefix.len() as u64;
+            let mut search = 0;
+
+            while let Some(index) = find_bytes(&buffer[search..], magic) {
+                let position = search + index;
+                let absolute = base + position as u64;
+                let match_end = absolute.saturating_add(magic.len() as u64);
+
+                if absolute >= start && match_end > offset {
+                    visit(self, absolute)?;
+                }
+
+                search = position + 1;
+            }
+
+            let keep = (magic.len() - 1).min(buffer.len());
+            prefix.clear();
+            prefix.extend_from_slice(&buffer[buffer.len() - keep..]);
+            offset = offset.checked_add(len as u64).ok_or(Error::Overflow {
+                context: "raw scan offset",
+            })?;
+        }
+
+        Ok(())
+    }
+
+    /// 扫描原始卷中的 `FILE` 记录，应用 fixup 并只回调可解析记录。
+    pub fn scan_raw_file_records<F>(
+        &mut self,
+        start: u64,
+        end: u64,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut NtfsVolume<R>, u64, &[u8]) -> Result<()>,
+    {
+        let record_size = self.record_size;
+        let bytes_per_sector = self.boot.bytes_per_sector as usize;
+
+        if record_size == 0 {
+            return Err(Error::Unsupported {
+                feature: "原始 FILE 记录大小",
+            });
+        }
+
+        self.scan_raw_magic(start, end, b"FILE", |volume, offset| {
+            let mut record = vec![0u8; record_size];
+
+            if volume.read_raw_at(offset, &mut record).is_err() {
+                return Ok(());
+            }
+            if apply_fixup(&mut record, bytes_per_sector).is_err() {
+                return Ok(());
+            }
+            if MftRecord::parse(&record).is_err() {
+                return Ok(());
+            }
+
+            visit(volume, offset, &record)
+        })
+    }
+
+    /// 扫描原始卷中的 `INDX` 块，应用 fixup 并只回调可解析块。
+    pub fn scan_raw_index_blocks<F>(
+        &mut self,
+        start: u64,
+        end: u64,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut NtfsVolume<R>, u64, &[u8]) -> Result<()>,
+    {
+        let block_size = self.boot.bytes_per_index_buffer as usize;
+        let bytes_per_sector = self.boot.bytes_per_sector as usize;
+
+        if block_size == 0 {
+            return Err(Error::Unsupported {
+                feature: "原始 INDX 块大小",
+            });
+        }
+
+        self.scan_raw_magic(start, end, b"INDX", |volume, offset| {
+            let mut block = vec![0u8; block_size];
+
+            if volume.read_raw_at(offset, &mut block).is_err() {
+                return Ok(());
+            }
+            if apply_fixup(&mut block, bytes_per_sector).is_err() {
+                return Ok(());
+            }
+            if IndxBlock::parse(&block).is_err() {
+                return Ok(());
+            }
+
+            visit(volume, offset, &block)
+        })
+    }
+
     pub fn lookup(&mut self, path: &str) -> Result<DirEntry> {
         let components: Vec<&str> = path
             .split(['\\', '/'])
@@ -607,6 +759,12 @@ fn absolute_target_components(
     target
         .strip_prefix('\\')
         .map(split_path_components)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn file_name_of_record(record: &MftRecord<'_>) -> Result<(String, FileReference)> {
