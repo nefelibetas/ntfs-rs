@@ -8,7 +8,8 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use ntfs_core::{
-    BootSector, FileReference, MftRecord, Namespace, Runlist, ATTRIBUTE_FILE_NAME, BOOT_SECTOR_SIZE,
+    BootSector, FileReference, MftRecord, Namespace, ReparseTarget, Runlist, ATTRIBUTE_FILE_NAME,
+    BOOT_SECTOR_SIZE,
 };
 use ntfs_win32::RawVolume;
 
@@ -27,6 +28,8 @@ pub use mft::{MftIter, MftRecordBuffer};
 use mft::{bootstrap, validate_geometry};
 
 pub(super) const EMPTY_NAME: &[u8] = &[];
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 pub struct DirEntry {
     pub file_reference: FileReference,
@@ -182,7 +185,137 @@ impl<R: ReadAt> NtfsVolume<R> {
             path: path.to_string(),
         })
     }
-    /// 读取整个文件的无名 `$DATA` 流。
+    /// 按路径查找，并跟随相对符号链接。
+    ///
+    /// 只跟随 `SYMLINK_FLAG_RELATIVE` 的符号链接；绝对目标、挂载点和
+    /// 跨卷目标返回 `Unsupported`。`max_depth` 限制连续跟随的重解析点数量。
+    pub fn lookup_following(&mut self, path: &str, max_depth: usize) -> Result<DirEntry> {
+        let mut pending: Vec<String> = path
+            .split(['\\', '/'])
+            .filter(|component| !component.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        if pending.is_empty() {
+            return Err(Error::InvalidPath {
+                path: path.to_string(),
+            });
+        }
+
+        pending.reverse();
+
+        let mut current = 5u64;
+        let mut current_sequence = None;
+        let mut followed = 0usize;
+
+        while let Some(component) = pending.pop() {
+            if component == "." {
+                continue;
+            }
+
+            if component == ".." {
+                if current == 5 {
+                    continue;
+                }
+
+                let record_bytes = self.read_mft_record(current)?;
+                let record = MftRecord::parse(&record_bytes)?;
+
+                if let Some(sequence) = current_sequence {
+                    self.validate_sequence(
+                        &record,
+                        FileReference {
+                            record_number: current,
+                            sequence_number: sequence,
+                        },
+                    )?;
+                }
+
+                let (_, parent) = file_name_of_record(&record)?;
+                current = parent.record_number;
+                current_sequence = Some(parent.sequence_number);
+                continue;
+            }
+
+            let entry = self
+                .find_directory_entry(current, current_sequence, &component)?
+                .ok_or_else(|| Error::PathNotFound {
+                    path: path.to_string(),
+                })?;
+            let is_last = pending.is_empty();
+
+            if entry.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                followed += 1;
+
+                if followed > max_depth {
+                    return Err(Error::Unsupported {
+                        feature: "重解析点跟随层数超限",
+                    });
+                }
+
+                let target = self.reparse_target_of(&entry)?;
+                let is_relative = target.symlink_flags.is_some_and(|flags| flags & 1 != 0);
+
+                if !is_relative
+                    || target.substitute_name.starts_with('\\')
+                    || target.substitute_name.starts_with('/')
+                    || target.substitute_name.as_bytes().get(1) == Some(&b':')
+                {
+                    return Err(Error::Unsupported {
+                        feature: "绝对重解析目标",
+                    });
+                }
+
+                let mut target_components: Vec<String> = target
+                    .substitute_name
+                    .split(['\\', '/'])
+                    .filter(|component| !component.is_empty())
+                    .map(str::to_string)
+                    .collect();
+
+                if target_components.is_empty() {
+                    return Err(Error::Unsupported {
+                        feature: "空重解析目标",
+                    });
+                }
+
+                for component in target_components.drain(..).rev() {
+                    pending.push(component);
+                }
+
+                continue;
+            }
+
+            if is_last {
+                return Ok(entry);
+            }
+
+            if !entry.is_directory() {
+                return Err(Error::NotDirectory {
+                    path: path.to_string(),
+                });
+            }
+
+            current = entry.file_reference.record_number;
+            current_sequence = Some(entry.file_reference.sequence_number);
+        }
+
+        Err(Error::PathNotFound {
+            path: path.to_string(),
+        })
+    }
+
+    fn reparse_target_of(&mut self, entry: &DirEntry) -> Result<ReparseTarget> {
+        let info = self.file_info_at(entry.file_reference)?;
+        let reparse = info.reparse.ok_or(Error::AttributeNotFound {
+            name: "$REPARSE_POINT",
+        })?;
+
+        reparse.target.ok_or(Error::Unsupported {
+            feature: "不支持的重解析点",
+        })
+    }
+
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let entry = self.lookup(path)?;
         self.read_entry_stream_all(&entry, EMPTY_NAME)
