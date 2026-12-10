@@ -1,0 +1,394 @@
+//! NTFS 卷访问层。
+//!
+//! `mod.rs` 保留卷生命周期、路径查找和 USN 路径解析；
+//! 属性解析、目录索引、数据流读取和 MFT 引导分别放在子模块里，
+//! 避免单文件过大。
+
+use std::collections::HashSet;
+
+use ntfs_core::{
+    BootSector, FileReference, MftRecord, Namespace, Runlist, ATTRIBUTE_FILE_NAME, BOOT_SECTOR_SIZE,
+};
+use ntfs_win32::RawVolume;
+
+use crate::error::{Error, Result};
+use crate::usn::UsnEvent;
+
+mod attributes;
+mod data;
+mod directory;
+mod mft;
+mod scan;
+
+pub use data::DataStream;
+
+use mft::{bootstrap, validate_geometry};
+
+pub(super) const EMPTY_NAME: &[u8] = &[];
+
+pub struct DirEntry {
+    pub file_reference: FileReference,
+    pub name: String,
+    pub namespace: Namespace,
+    pub file_attributes: u32,
+}
+
+impl DirEntry {
+    pub fn is_directory(&self) -> bool {
+        // `$FILE_NAME` 的目录位是 0x10000000（MFT 记录标志的副本）；
+        // 同时兼容标准 FILE_ATTRIBUTE_DIRECTORY 0x10。
+        self.file_attributes & (0x0000_0010 | 0x1000_0000) != 0
+    }
+}
+
+/// 按偏移读取字节的抽象。
+///
+/// `RawVolume` 是生产实现；内存镜像测试可以实现这个 trait，复用完整解析流程。
+/// 这个 trait 本身不缓存；需要块缓存的调用方可以在自己的实现里加。
+pub trait ReadAt {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()>;
+}
+
+impl ReadAt for RawVolume {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        ntfs_win32::RawVolume::read_exact_at(self, offset, buf).map_err(Error::from)
+    }
+}
+
+/// 一个已打开、可读取 MFT 的 NTFS 卷。
+///
+/// 打开流程：
+/// 1. 通过 `FSCTL_GET_NTFS_VOLUME_DATA` 取几何信息；
+/// 2. 读引导扇区，解析 MFT 起点和记录大小；
+/// 3. 读 MFT 记录 0，解析 `$MFT` 的无名 `$DATA` 运行列表；
+/// 4. 后续按记录号读取 MFT。
+///
+/// 这个类型不缓存 MFT 记录或索引块：每次查询都读取卷的当前状态，
+/// 避免调用方拿到过期元数据。只懒加载不可变的 `$UpCase` 表。
+pub struct NtfsVolume<R = RawVolume> {
+    reader: R,
+    boot: BootSector,
+    mft_runs: Runlist,
+    record_size: usize,
+    /// 懒加载的 `$UpCase` 表，65536 个 UTF-16 大写映射。
+    upcase: Option<Vec<u16>>,
+}
+impl NtfsVolume<RawVolume> {
+    /// 打开卷并完成 MFT 引导。
+    pub fn open(mut raw: RawVolume) -> Result<Self> {
+        let geometry = raw.ntfs_volume_data()?;
+
+        let mut boot_bytes = [0u8; BOOT_SECTOR_SIZE];
+        raw.read_exact_at(0, &mut boot_bytes)?;
+        let boot = BootSector::parse(&boot_bytes)?;
+
+        validate_geometry(&geometry, &boot)?;
+
+        let (mft_runs, record_size) = bootstrap(&mut raw, &boot)?;
+
+        Ok(Self {
+            reader: raw,
+            boot,
+            mft_runs,
+            record_size,
+            upcase: None,
+        })
+    }
+}
+
+impl<R: ReadAt> NtfsVolume<R> {
+    /// 使用调用方提供的引导扇区和读取器打开卷。
+    ///
+    /// 这个入口不做 `FSCTL_GET_NTFS_VOLUME_DATA` 交叉校验，适合内存镜像测试
+    /// 或已经通过其他方式拿到几何信息的调用方。
+    pub fn open_with_boot(mut reader: R, boot: BootSector) -> Result<Self> {
+        let (mft_runs, record_size) = bootstrap(&mut reader, &boot)?;
+
+        Ok(Self {
+            reader,
+            boot,
+            mft_runs,
+            record_size,
+            upcase: None,
+        })
+    }
+
+    pub fn boot(&self) -> &BootSector {
+        &self.boot
+    }
+
+    pub fn mft_runs(&self) -> &Runlist {
+        &self.mft_runs
+    }
+
+    pub fn record_size(&self) -> usize {
+        self.record_size
+    }
+    pub fn lookup(&mut self, path: &str) -> Result<DirEntry> {
+        let components: Vec<&str> = path
+            .split(['\\', '/'])
+            .filter(|component| !component.is_empty())
+            .collect();
+
+        if components.is_empty() {
+            return Err(Error::InvalidPath {
+                path: path.to_string(),
+            });
+        }
+
+        let mut current = 5u64;
+
+        for (index, component) in components.iter().enumerate() {
+            let entries = self.list_directory(current)?;
+            let mut found = None;
+
+            for entry in entries {
+                if self.names_equal(&entry.name, component)? {
+                    found = Some(entry);
+                    break;
+                }
+            }
+
+            let entry = found.ok_or_else(|| Error::PathNotFound {
+                path: path.to_string(),
+            })?;
+
+            if index + 1 == components.len() {
+                return Ok(entry);
+            }
+
+            if !entry.is_directory() {
+                return Err(Error::NotDirectory {
+                    path: path.to_string(),
+                });
+            }
+
+            let child_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+            let child = MftRecord::parse(&child_bytes)?;
+
+            if child.header().sequence_number != entry.file_reference.sequence_number {
+                return Err(Error::StaleReference {
+                    record_number: entry.file_reference.record_number,
+                });
+            }
+
+            current = entry.file_reference.record_number;
+        }
+
+        Err(Error::InvalidPath {
+            path: path.to_string(),
+        })
+    }
+    /// 读取整个文件的无名 `$DATA` 流。
+    pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
+        let entry = self.lookup(path)?;
+        self.read_entry_stream_all(&entry, EMPTY_NAME)
+    }
+
+    /// 读取文件无名 `$DATA` 流的一段，返回实际读取的字节数。
+    pub fn read_file_range(
+        &mut self,
+        entry: &DirEntry,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        self.read_entry_data(entry, offset, buf)
+    }
+    /// 读取指定数据流的一段；`name` 为空表示无名流。
+    pub fn read_named_stream_range(
+        &mut self,
+        entry: &DirEntry,
+        name: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        let encoded: Vec<u8> = name
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+
+        self.read_entry_data_named(entry, &encoded, offset, buf)
+    }
+    /// 用 USN 事件里的父引用和名称解析当前路径。
+    ///
+    /// 删除/重命名后父目录可能已变化，解析失败时返回错误。
+    pub fn resolve_usn_path(&mut self, event: &UsnEvent) -> Result<String> {
+        let parent = event
+            .parent_file_reference()
+            .ok_or(Error::Unsupported {
+                feature: "128 位 USN 父文件 ID",
+            })?;
+        let parent_path = self.path_of_directory(parent)?;
+
+        if parent_path.is_empty() {
+            Ok(event.name.clone())
+        } else {
+            Ok(format!("{parent_path}\\{}", event.name))
+        }
+    }
+
+    fn path_of_directory(&mut self, reference: FileReference) -> Result<String> {
+        let mut components = Vec::new();
+        let mut current = reference;
+        let mut seen = HashSet::new();
+
+        for _ in 0..256 {
+            if current.record_number == 5 {
+                components.reverse();
+                return Ok(components.join("\\"));
+            }
+
+            if !seen.insert(current.record_number) {
+                return Err(Error::Unsupported {
+                    feature: "目录父引用成环",
+                });
+            }
+
+            let record_bytes = self.read_mft_record(current.record_number)?;
+            let record = MftRecord::parse(&record_bytes)?;
+
+            if record.header().sequence_number != current.sequence_number {
+                return Err(Error::StaleReference {
+                    record_number: current.record_number,
+                });
+            }
+
+            if !record.header().is_directory() {
+                return Err(Error::Unsupported {
+                    feature: "USN 父引用不是目录",
+                });
+            }
+
+            let mut chosen = None;
+            let mut fallback = None;
+
+            for attribute in record.attributes() {
+                let attribute = attribute?;
+
+                if attribute.header().type_code != ATTRIBUTE_FILE_NAME {
+                    continue;
+                }
+
+                let file_name = attribute.as_file_name()?;
+                let value = (file_name.name_lossy(), file_name.parent);
+
+                if file_name.namespace.is_win32() {
+                    chosen = Some(value);
+                    break;
+                }
+
+                if fallback.is_none() {
+                    fallback = Some(value);
+                }
+            }
+
+            let (name, parent) = chosen.or(fallback).ok_or(Error::AttributeNotFound {
+                name: "$FILE_NAME",
+            })?;
+
+            components.push(name);
+            current = parent;
+        }
+
+        Err(Error::Unsupported {
+            feature: "目录层级过深",
+        })
+    }
+    fn names_equal(&mut self, left: &str, right: &str) -> Result<bool> {
+        if left.eq_ignore_ascii_case(right) {
+            return Ok(true);
+        }
+
+        if left.is_ascii() && right.is_ascii() {
+            return Ok(false);
+        }
+
+        self.ensure_upcase()?;
+
+        let table = self.upcase.as_deref().ok_or(Error::InconsistentGeometry {
+            field: "$UpCase table",
+        })?;
+
+        Ok(upcase_eq(table, left, right))
+    }
+    pub(super) fn record_entry(&mut self, index: u64) -> Result<DirEntry> {
+        let record_bytes = self.read_mft_record(index)?;
+        let record = MftRecord::parse(&record_bytes)?;
+
+        if record.header().is_directory() {
+            return Err(Error::Unsupported {
+                feature: "元数据记录是目录",
+            });
+        }
+
+        Ok(DirEntry {
+            file_reference: FileReference {
+                record_number: index,
+                sequence_number: record.header().sequence_number,
+            },
+            name: String::new(),
+            namespace: Namespace::Win32,
+            file_attributes: 0,
+        })
+    }
+
+    pub(super) fn validate_sequence(&self, record: &MftRecord<'_>, entry: &DirEntry) -> Result<()> {
+        if record.header().sequence_number != entry.file_reference.sequence_number {
+            return Err(Error::StaleReference {
+                record_number: entry.file_reference.record_number,
+            });
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn validate_reference(&self, record: &MftRecord<'_>, entry: &DirEntry) -> Result<()> {
+        self.validate_sequence(record, entry)?;
+
+        if record.header().is_directory() {
+            return Err(Error::Unsupported {
+                feature: "把目录当作文件读取",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+fn upcase_eq(table: &[u16], left: &str, right: &str) -> bool {
+    let mut left = left.encode_utf16();
+    let mut right = right.encode_utf16();
+
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(left), Some(right)) => {
+                let left = table.get(left as usize).copied().unwrap_or(left);
+                let right = table.get(right as usize).copied().unwrap_or(right);
+
+                if left != right {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::upcase_eq;
+
+    #[test]
+    fn upcase_comparison_uses_table() {
+        let mut table: Vec<u16> = (0..=u16::MAX).collect();
+
+        for letter in b'a'..=b'z' {
+            table[letter as usize] = (letter as u16) - 0x20;
+        }
+
+        table[0x017F] = 'S' as u16;
+
+        assert!(upcase_eq(&table, "$UpCase", "$UPCA\u{017F}E"));
+        assert!(!upcase_eq(&table, "abc", "abd"));
+    }
+}

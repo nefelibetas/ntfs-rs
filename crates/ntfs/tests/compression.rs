@@ -220,3 +220,45 @@ fn reads_compressed_and_raw_units() {
     assert!(boundary[..8].iter().all(|byte| *byte == 0xBB));
     assert!(boundary[8..].iter().all(|byte| *byte == 0));
 }
+
+#[test]
+fn reusable_stream_reads_repeated_ranges() {
+    let boot = boot();
+    let mut volume = NtfsVolume::open_with_boot(MemoryImage { data: image() }, boot)
+        .expect("打开合成压缩卷失败");
+
+    let entry = DirEntry {
+        file_reference: FileReference {
+            record_number: RECORD_NUMBER,
+            sequence_number: SEQUENCE,
+        },
+        name: "compressed".to_string(),
+        namespace: Namespace::Win32,
+        file_attributes: 0,
+    };
+
+    let stream = volume.open_data_stream(&entry).expect("打开数据流失败");
+    assert_eq!(stream.size(), DATA_SIZE);
+
+    let mut first = [0u8; 32];
+    let read = stream
+        .read(&mut volume, 8184, &mut first)
+        .expect("首次读取失败");
+    assert_eq!(read, 32);
+    assert!(first[..8].iter().all(|byte| *byte == b'A'));
+    assert!(first[8..].iter().all(|byte| *byte == 0xBB));
+
+    let mut second = [0u8; 32];
+    let read = stream
+        .read(&mut volume, 8184, &mut second)
+        .expect("重复读取失败");
+    assert_eq!(read, 32);
+    assert_eq!(first, second);
+
+    let mut start = [0u8; 16];
+    let read = stream
+        .read(&mut volume, 0, &mut start)
+        .expect("读取流开头失败");
+    assert_eq!(read, 16);
+    assert!(start.iter().all(|byte| *byte == b'A'));
+}
