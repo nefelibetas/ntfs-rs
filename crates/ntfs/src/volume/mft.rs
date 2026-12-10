@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use ntfs_core::{
-    apply_fixup, AttributeList, BootSector, FileReference, MftRecord, Runlist,
+    apply_fixup, AttributeData, AttributeList, BootSector, FileReference, MftRecord, Runlist,
     ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA,
 };
 use ntfs_win32::NtfsVolumeData;
@@ -25,9 +25,106 @@ impl<R: ReadAt> NtfsVolume<R> {
             index,
         )
     }
+
+    /// `$MFT::$DATA` 的有效数据长度。
+    pub fn mft_data_size(&self) -> u64 {
+        self.mft_data_size
+    }
+
+    /// 有效 MFT 记录数。
+    pub fn mft_record_count(&self) -> u64 {
+        self.mft_record_count
+    }
+
+    /// 遍历所有有效 MFT 记录。
+    ///
+    /// 每条记录单独读取；损坏或不存在的记录会作为 `Err` 返回，迭代继续。
+    pub fn iter_mft(&mut self) -> MftIter<'_, R> {
+        MftIter::new(self, 0, self.mft_record_count)
+    }
+
+    /// 遍历指定范围内的 MFT 记录。
+    ///
+    /// `start` 和 `end` 会被限制在 `0..=mft_record_count()`。
+    pub fn iter_mft_range(&mut self, start: u64, end: u64) -> MftIter<'_, R> {
+        MftIter::new(self, start, end)
+    }
 }
 
-pub(super) fn bootstrap<R: ReadAt>(reader: &mut R, boot: &BootSector) -> Result<(Runlist, usize)> {
+/// 一条已读取并应用 fixup 的 MFT 记录。
+#[derive(Clone, Debug)]
+pub struct MftRecordBuffer {
+    index: u64,
+    bytes: Vec<u8>,
+}
+
+impl MftRecordBuffer {
+    /// MFT 记录号。
+    pub fn index(&self) -> u64 {
+        self.index
+    }
+
+    /// 已应用 fixup 的原始记录字节。
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// 解析为 `ntfs_core::MftRecord`。
+    pub fn parse(&self) -> Result<MftRecord<'_>> {
+        Ok(MftRecord::parse(&self.bytes)?)
+    }
+}
+
+/// 按记录号顺序遍历 MFT。
+pub struct MftIter<'a, R> {
+    volume: &'a mut NtfsVolume<R>,
+    next: u64,
+    end: u64,
+}
+
+impl<'a, R: ReadAt> MftIter<'a, R> {
+    fn new(volume: &'a mut NtfsVolume<R>, start: u64, end: u64) -> Self {
+        let end = end.min(volume.mft_record_count);
+        let start = start.min(end);
+
+        Self {
+            volume,
+            next: start,
+            end,
+        }
+    }
+}
+
+impl<R: ReadAt> Iterator for MftIter<'_, R> {
+    type Item = Result<MftRecordBuffer>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.end {
+            return None;
+        }
+
+        let index = self.next;
+        self.next += 1;
+
+        Some(
+            self.volume
+                .read_mft_record(index)
+                .map(|bytes| MftRecordBuffer { index, bytes }),
+        )
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = usize::try_from(self.end - self.next).unwrap_or(usize::MAX);
+        (remaining, Some(remaining))
+    }
+}
+
+impl<R: ReadAt> ExactSizeIterator for MftIter<'_, R> {}
+
+pub(super) fn bootstrap<R: ReadAt>(
+    reader: &mut R,
+    boot: &BootSector,
+) -> Result<(Runlist, usize, u64)> {
     let record_size = boot.bytes_per_file_record as usize;
     let mft_offset = boot
         .mft_lcn
@@ -42,6 +139,7 @@ pub(super) fn bootstrap<R: ReadAt>(reader: &mut R, boot: &BootSector) -> Result<
 
     let record = MftRecord::parse(&record_bytes)?;
     let base_attributes = unnamed_data_attributes(&record)?;
+    let data_size = mft_data_size(&base_attributes)?;
     let mut runs = merge_attribute_runlists(base_attributes)?;
 
     let mut extents = mft_data_extents(&record)?;
@@ -116,7 +214,7 @@ pub(super) fn bootstrap<R: ReadAt>(reader: &mut R, boot: &BootSector) -> Result<
         });
     }
 
-    Ok((runs, record_size))
+    Ok((runs, record_size, data_size))
 }
 
 fn read_mft_record_with_runs<R: ReadAt>(
@@ -157,6 +255,31 @@ fn unnamed_data_attributes(record: &MftRecord<'_>) -> Result<Vec<ResolvedAttribu
     }
 
     Ok(attributes)
+}
+
+fn mft_data_size(attributes: &[ResolvedAttribute]) -> Result<u64> {
+    let mut data_size = 0u64;
+
+    for attribute in attributes {
+        match attribute.data {
+            AttributeData::NonResident { data_size: size, .. } => {
+                data_size = data_size.max(size);
+            }
+            AttributeData::Resident { .. } => {
+                return Err(Error::Unsupported {
+                    feature: "驻留的 $MFT 数据",
+                });
+            }
+        }
+    }
+
+    if data_size == 0 {
+        return Err(Error::AttributeNotFound {
+            name: "$MFT::$DATA",
+        });
+    }
+
+    Ok(data_size)
 }
 
 fn merge_attribute_runlists(mut attributes: Vec<ResolvedAttribute>) -> Result<Runlist> {
