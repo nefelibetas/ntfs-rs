@@ -4,5 +4,5 @@ members = ["crates/ntfs-win32", "crates/ntfs-core", "crates/ntfs", "crates/ntfs-
 default-members = ["crates/ntfs-win32", "crates/ntfs-core", "crates/ntfs", "crates/ntfs-recovery"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"

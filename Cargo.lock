@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ntfs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ntfs-core",
  "ntfs-win32",
@@ -12,11 +12,11 @@ dependencies = [
 
 [[package]]
 name = "ntfs-core"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "ntfs-recovery"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ntfs",
  "ntfs-core",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "ntfs-win32"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "windows-sys",
 ]
