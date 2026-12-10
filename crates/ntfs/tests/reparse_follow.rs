@@ -665,4 +665,20 @@ fn scans_raw_magic() {
         .expect("原始 INDX 雕刻失败");
 
     assert!(index_blocks.contains(&(INDX_LCN * CLUSTER_SIZE as u64)));
+
+    let carved = volume
+        .carve_file_records(0, (TOTAL_SECTORS * SECTOR_SIZE) as u64)
+        .expect("雕刻 FILE 记录失败");
+    let record0 = carved
+        .iter()
+        .find(|record| record.record_number == 0)
+        .expect("没有雕刻出 MFT 记录 0");
+    assert!(record0.is_in_use);
+    assert!(record0.parse().is_ok());
+
+    let deleted = carved
+        .iter()
+        .find(|record| record.record_number == DELETED_RECORD)
+        .expect("没有雕刻出删除记录");
+    assert!(!deleted.is_in_use);
 }

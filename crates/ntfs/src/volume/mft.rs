@@ -256,6 +256,52 @@ impl<R: ReadAt> NtfsVolume<R> {
 
         Ok(())
     }
+
+    /// 扫描原始卷并收集可解析的 `FILE` 记录。
+    pub fn carve_file_records(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<CarvedMftRecord>> {
+        let mut records = Vec::new();
+
+        self.scan_raw_file_records(start, end, |_volume, offset, bytes| {
+            if let Ok(record) = MftRecord::parse(bytes) {
+                let header = record.header();
+
+                records.push(CarvedMftRecord {
+                    offset,
+                    record_number: header.record_number as u64,
+                    sequence_number: header.sequence_number,
+                    is_in_use: header.is_in_use(),
+                    is_directory: header.is_directory(),
+                    bytes: bytes.to_vec(),
+                });
+            }
+
+            Ok(())
+        })?;
+
+        Ok(records)
+    }
+}
+
+/// 从原始卷雕刻出的 FILE 记录。
+#[derive(Clone, Debug)]
+pub struct CarvedMftRecord {
+    pub offset: u64,
+    pub record_number: u64,
+    pub sequence_number: u16,
+    pub is_in_use: bool,
+    pub is_directory: bool,
+    pub bytes: Vec<u8>,
+}
+
+impl CarvedMftRecord {
+    /// 解析雕刻记录。
+    pub fn parse(&self) -> Result<MftRecord<'_>> {
+        Ok(MftRecord::parse(&self.bytes)?)
+    }
 }
 
 /// 一条未使用 MFT 记录对应的候选恢复项。
