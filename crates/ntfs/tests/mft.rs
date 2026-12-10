@@ -170,6 +170,7 @@ fn opens_system_volume_and_reads_mft() {
     assert!(!boot_status.resident);
     assert!(boot_status.allocated_clusters > 0);
     assert!(boot_status.used_clusters > 0);
+    assert!(!boot_status.likely_intact());
 
     let info = ntfs.file_info(&boot_entry).expect("读取 $Boot 元数据失败");
     assert!(!info.is_directory);

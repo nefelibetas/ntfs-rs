@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::file::FileInfo;
 
 use super::attributes::{attribute_lowest_vcn, ResolvedAttribute};
-use super::data::read_stream;
+use super::data::{read_stream, DataStream};
 use super::{NtfsVolume, ReadAt};
 
 impl<R: ReadAt> NtfsVolume<R> {
@@ -106,44 +106,73 @@ impl<R: ReadAt> NtfsVolume<R> {
         let stream = self.open_data_stream_at(reference)?;
 
         if stream.is_resident() {
-            return Ok(RecoveryStatus {
-                resident: true,
-                ..RecoveryStatus::default()
+            return recovery_status_for_stream(&stream, None);
+        }
+
+        let bitmap_bytes = self.read_cluster_bitmap()?;
+        let bitmap = Bitmap::parse(&bitmap_bytes);
+
+        recovery_status_for_stream(&stream, Some(&bitmap))
+    }
+
+    /// 扫描删除记录并计算数据占用状态。
+    pub fn scan_deleted_with_status(&mut self) -> Vec<RecoveryCandidate> {
+        let entries = self.scan_deleted();
+        let mut bitmap_bytes: Option<Vec<u8>> = None;
+        let mut candidates = Vec::new();
+
+        for entry in entries {
+            let stream = match self.open_data_stream_at(entry.reference) {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+
+            if !stream.is_resident() && bitmap_bytes.is_none() {
+                match self.read_cluster_bitmap() {
+                    Ok(bytes) => bitmap_bytes = Some(bytes),
+                    Err(_) => break,
+                }
+            }
+
+            let bitmap = bitmap_bytes.as_deref().map(Bitmap::parse);
+            let status = match recovery_status_for_stream(&stream, bitmap.as_ref()) {
+                Ok(status) => status,
+                Err(_) => continue,
+            };
+
+            candidates.push(RecoveryCandidate { entry, status });
+        }
+
+        candidates
+    }
+
+    /// 读取一个恢复候选的无名 `$DATA` 流。
+    ///
+    /// 目录或没有数据流的记录会返回错误；调用方应先用
+    /// `recovery_status` 判断簇是否可能已被覆盖。
+    pub fn read_recovery(&mut self, entry: &RecoveryEntry) -> Result<Vec<u8>> {
+        if entry.info.is_directory {
+            return Err(Error::Unsupported {
+                feature: "恢复目录数据",
             });
         }
 
-        let runs = stream.runs().ok_or(Error::InconsistentGeometry {
-            field: "non-resident stream runs",
+        let stream = self.open_data_stream_at(entry.reference)?;
+        let size = usize::try_from(stream.size()).map_err(|_| Error::Unsupported {
+            feature: "恢复文件大小超出地址空间",
         })?;
-        let bitmap_bytes = self.read_cluster_bitmap()?;
-        let bitmap = Bitmap::parse(&bitmap_bytes);
-        let mut status = RecoveryStatus::default();
 
-        for run in runs.runs() {
-            let Some(lcn) = run.lcn else {
-                continue;
-            };
-
-            status.allocated_clusters = status
-                .allocated_clusters
-                .checked_add(run.clusters)
-                .ok_or(Error::Overflow {
-                    context: "recovery allocated clusters",
-                })?;
-            let end = lcn.checked_add(run.clusters).ok_or(Error::Overflow {
-                context: "recovery cluster range",
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| Error::Unsupported {
+                feature: "恢复文件过大，无法一次性读入",
             })?;
+        data.resize(size, 0);
 
-            for cluster in lcn..end {
-                if bitmap.is_used(cluster) {
-                    status.used_clusters += 1;
-                } else {
-                    status.free_clusters += 1;
-                }
-            }
-        }
+        let read = stream.read(self, 0, &mut data)?;
+        data.truncate(read);
 
-        Ok(status)
+        Ok(data)
     }
 
     /// 遍历指定范围内的 MFT 记录。
@@ -204,6 +233,75 @@ pub struct RecoveryStatus {
     pub free_clusters: u64,
     /// 已被其他数据占用的簇数。
     pub used_clusters: u64,
+}
+
+impl RecoveryStatus {
+    /// 是否没有发现被重新占用的簇。
+    ///
+    /// 这只能说明数据“可能完整”；仍需实际读取校验。
+    pub fn likely_intact(&self) -> bool {
+        self.used_clusters == 0
+    }
+}
+
+/// 一个删除记录及其数据占用状态。
+#[derive(Clone, Debug)]
+pub struct RecoveryCandidate {
+    pub entry: RecoveryEntry,
+    pub status: RecoveryStatus,
+}
+
+impl RecoveryCandidate {
+    /// 是否没有发现被重新占用的簇。
+    pub fn likely_intact(&self) -> bool {
+        self.status.likely_intact()
+    }
+}
+
+fn recovery_status_for_stream(
+    stream: &DataStream,
+    bitmap: Option<&Bitmap<'_>>,
+) -> Result<RecoveryStatus> {
+    if stream.is_resident() {
+        return Ok(RecoveryStatus {
+            resident: true,
+            ..RecoveryStatus::default()
+        });
+    }
+
+    let bitmap = bitmap.ok_or(Error::Unsupported {
+        feature: "簇位图不可用",
+    })?;
+    let runs = stream.runs().ok_or(Error::InconsistentGeometry {
+        field: "non-resident stream runs",
+    })?;
+    let mut status = RecoveryStatus::default();
+
+    for run in runs.runs() {
+        let Some(lcn) = run.lcn else {
+            continue;
+        };
+
+        status.allocated_clusters = status
+            .allocated_clusters
+            .checked_add(run.clusters)
+            .ok_or(Error::Overflow {
+                context: "recovery allocated clusters",
+            })?;
+        let end = lcn.checked_add(run.clusters).ok_or(Error::Overflow {
+            context: "recovery cluster range",
+        })?;
+
+        for cluster in lcn..end {
+            if bitmap.is_used(cluster) {
+                status.used_clusters += 1;
+            } else {
+                status.free_clusters += 1;
+            }
+        }
+    }
+
+    Ok(status)
 }
 
 /// 一条已读取并应用 fixup 的 MFT 记录。

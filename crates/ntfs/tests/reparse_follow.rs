@@ -18,6 +18,11 @@ const ROOT_RECORD: u64 = 5;
 const LINK_RECORD: u64 = 20;
 const REAL_RECORD: u64 = 21;
 const DELETED_RECORD: u64 = 22;
+const DELETED_NONRESIDENT_RECORD: u64 = 23;
+const BITMAP_RECORD: u64 = 6;
+const DELETED_DATA_LCN: u64 = 150;
+const DELETED_DATA_CLUSTERS: u8 = 1;
+const DELETED_DATA_SIZE: u64 = CLUSTER_SIZE as u64;
 
 struct MemoryImage {
     data: Vec<u8>,
@@ -90,6 +95,27 @@ fn mft_data_attribute() -> Vec<u8> {
     put_u64(&mut attribute, 0x28, MFT_DATA_SIZE);
     put_u64(&mut attribute, 0x30, MFT_DATA_SIZE);
     put_u64(&mut attribute, 0x38, MFT_DATA_SIZE);
+    put_u64(&mut attribute, 0x40, 0);
+    attribute[0x40..0x40 + runlist.len()].copy_from_slice(&runlist);
+
+    attribute
+}
+
+fn deleted_nonresident_data() -> Vec<u8> {
+    let runlist = [0x21, DELETED_DATA_CLUSTERS, DELETED_DATA_LCN as u8, 0x00, 0x00];
+    let length = (0x40 + runlist.len()).next_multiple_of(8);
+    let mut attribute = vec![0u8; length];
+
+    put_u32(&mut attribute, 0x00, ATTRIBUTE_DATA);
+    put_u32(&mut attribute, 0x04, length as u32);
+    attribute[0x08] = 1;
+    put_u16(&mut attribute, 0x0E, 2);
+    put_u64(&mut attribute, 0x10, 0);
+    put_u64(&mut attribute, 0x18, (DELETED_DATA_CLUSTERS - 1) as u64);
+    put_u16(&mut attribute, 0x20, 0x40);
+    put_u64(&mut attribute, 0x28, DELETED_DATA_SIZE);
+    put_u64(&mut attribute, 0x30, DELETED_DATA_SIZE);
+    put_u64(&mut attribute, 0x38, DELETED_DATA_SIZE);
     put_u64(&mut attribute, 0x40, 0);
     attribute[0x40..0x40 + runlist.len()].copy_from_slice(&runlist);
 
@@ -250,6 +276,15 @@ fn image_with_reparse(substitute: &str, flags: u32) -> Vec<u8> {
     install_record(&mut data, 0, &build_record(0, 1, &[mft_data_attribute()]));
     install_record(
         &mut data,
+        BITMAP_RECORD,
+        &build_record(
+            BITMAP_RECORD as u32,
+            1,
+            &[resident_attribute(ATTRIBUTE_DATA, &[0u8; 20], 1)],
+        ),
+    );
+    install_record(
+        &mut data,
         ROOT_RECORD,
         &build_record(
             ROOT_RECORD as u32,
@@ -295,6 +330,25 @@ fn image_with_reparse(substitute: &str, flags: u32) -> Vec<u8> {
             ],
         ),
     );
+    install_record(
+        &mut data,
+        DELETED_NONRESIDENT_RECORD,
+        &build_record(
+            DELETED_NONRESIDENT_RECORD as u32,
+            0,
+            &[
+                resident_attribute(
+                    ATTRIBUTE_FILE_NAME,
+                    &file_name_value("deleted-nr.bin", 0),
+                    1,
+                ),
+                deleted_nonresident_data(),
+            ],
+        ),
+    );
+
+    let deleted_data_offset = DELETED_DATA_LCN as usize * CLUSTER_SIZE;
+    data[deleted_data_offset..deleted_data_offset + DELETED_DATA_SIZE as usize].fill(0xAB);
 
     data
 }
@@ -364,14 +418,50 @@ fn scans_deleted_record_and_reads_data() {
         .expect("计算删除记录簇占用失败");
     assert!(status.resident);
     assert_eq!(status.allocated_clusters, 0);
+    assert!(status.likely_intact());
 
-    let stream = volume
-        .open_data_stream_at(entry.reference)
-        .expect("打开删除记录数据流失败");
-    let mut data = vec![0u8; entry.info.data_size as usize];
-    let read = stream
-        .read(&mut volume, 0, &mut data)
+    let candidates = volume.scan_deleted_with_status();
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate.entry.reference.record_number == DELETED_RECORD)
+        .expect("带状态扫描没有找到删除记录");
+    assert!(candidate.status.resident);
+    assert!(candidate.likely_intact());
+
+    let recovered = volume
+        .read_recovery(entry)
         .expect("读取删除记录数据失败");
 
-    assert_eq!(&data[..read], b"deleted data");
+    assert_eq!(recovered, b"deleted data");
+}
+
+#[test]
+fn recovers_nonresident_deleted_data() {
+    let boot = boot();
+    let mut volume = NtfsVolume::open_with_boot(MemoryImage { data: image() }, boot)
+        .expect("打开合成卷失败");
+
+    let deleted = volume.scan_deleted();
+    let entry = deleted
+        .iter()
+        .find(|entry| entry.reference.record_number == DELETED_NONRESIDENT_RECORD)
+        .expect("没有找到非驻留删除记录");
+
+    assert_eq!(entry.info.names[0].name, "deleted-nr.bin");
+    assert_eq!(entry.info.data_size, DELETED_DATA_SIZE);
+
+    let status = volume
+        .recovery_status(entry.reference)
+        .expect("计算非驻留删除记录簇占用失败");
+    assert!(!status.resident);
+    assert_eq!(status.allocated_clusters, 1);
+    assert_eq!(status.free_clusters, 1);
+    assert_eq!(status.used_clusters, 0);
+    assert!(status.likely_intact());
+
+    let recovered = volume
+        .read_recovery(entry)
+        .expect("读取非驻留删除记录失败");
+    assert_eq!(recovered.len(), DELETED_DATA_SIZE as usize);
+    assert!(recovered.iter().all(|byte| *byte == 0xAB));
 }

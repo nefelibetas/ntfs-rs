@@ -24,7 +24,9 @@ mod mft;
 mod scan;
 
 pub use data::DataStream;
-pub use mft::{MftIter, MftRecordBuffer, RecoveryEntry, RecoveryStatus};
+pub use mft::{
+    MftIter, MftRecordBuffer, RecoveryCandidate, RecoveryEntry, RecoveryStatus,
+};
 
 use mft::{bootstrap, validate_geometry};
 
