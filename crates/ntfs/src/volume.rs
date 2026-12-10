@@ -42,6 +42,7 @@ impl DirEntry {
 /// 按偏移读取字节的抽象。
 ///
 /// `RawVolume` 是生产实现；内存镜像测试可以实现这个 trait，复用完整解析流程。
+/// 这个 trait 本身不缓存；需要块缓存的调用方可以在自己的实现里加。
 pub trait ReadAt {
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()>;
 }
@@ -59,6 +60,9 @@ impl ReadAt for RawVolume {
 /// 2. 读引导扇区，解析 MFT 起点和记录大小；
 /// 3. 读 MFT 记录 0，解析 `$MFT` 的无名 `$DATA` 运行列表；
 /// 4. 后续按记录号读取 MFT。
+///
+/// 这个类型不缓存 MFT 记录或索引块：每次查询都读取卷的当前状态，
+/// 避免调用方拿到过期元数据。只懒加载不可变的 `$UpCase` 表。
 pub struct NtfsVolume<R = RawVolume> {
     reader: R,
     boot: BootSector,
@@ -178,26 +182,29 @@ impl<R: ReadAt> NtfsVolume<R> {
         let record_bytes = self.read_mft_record(3)?;
         let record = MftRecord::parse(&record_bytes)?;
 
-        let label = self
-            .resolve_attributes(&record, 3, ATTRIBUTE_VOLUME_NAME, &[EMPTY_NAME])?
-            .into_iter()
-            .find_map(|attribute| attribute.resident)
-            .map(|value| decode_utf16(&value))
+        let attributes = self.resolve_attributes_matching(&record, 3, |kind, name| {
+            name.is_empty()
+                && matches!(
+                    kind,
+                    ATTRIBUTE_VOLUME_NAME | ATTRIBUTE_VOLUME_INFORMATION
+                )
+        })?;
+
+        let label = attributes
+            .iter()
+            .find(|attribute| attribute.type_code == ATTRIBUTE_VOLUME_NAME)
+            .and_then(|attribute| attribute.resident.as_deref())
+            .map(decode_utf16)
             .unwrap_or_default();
 
-        let value = self
-            .resolve_attributes(
-                &record,
-                3,
-                ATTRIBUTE_VOLUME_INFORMATION,
-                &[EMPTY_NAME],
-            )?
-            .into_iter()
-            .find_map(|attribute| attribute.resident)
+        let value = attributes
+            .iter()
+            .find(|attribute| attribute.type_code == ATTRIBUTE_VOLUME_INFORMATION)
+            .and_then(|attribute| attribute.resident.as_deref())
             .ok_or(Error::AttributeNotFound {
                 name: "$VOLUME_INFORMATION",
             })?;
-        let information = VolumeInformation::parse(&value)?;
+        let information = VolumeInformation::parse(value)?;
 
         Ok(VolumeInfo {
             label,
@@ -234,12 +241,16 @@ impl<R: ReadAt> NtfsVolume<R> {
             });
         }
 
-        let root_attributes = self.resolve_attributes(
-            &record,
-            index,
-            ATTRIBUTE_INDEX_ROOT,
-            &[I30_NAME, EMPTY_NAME],
-        )?;
+        let index_attributes = self.resolve_attributes_matching(&record, index, |kind, name| {
+            matches!(
+                kind,
+                ATTRIBUTE_INDEX_ROOT | ATTRIBUTE_INDEX_ALLOCATION
+            ) && (name == I30_NAME || name.is_empty())
+        })?;
+
+        let (root_attributes, allocation_attributes): (Vec<_>, Vec<_>) = index_attributes
+            .into_iter()
+            .partition(|attribute| attribute.type_code == ATTRIBUTE_INDEX_ROOT);
 
         let root_value = root_attributes
             .iter()
@@ -249,13 +260,6 @@ impl<R: ReadAt> NtfsVolume<R> {
             })?;
 
         let index_root = IndexRoot::parse(root_value)?;
-
-        let allocation_attributes = self.resolve_attributes(
-            &record,
-            index,
-            ATTRIBUTE_INDEX_ALLOCATION,
-            &[I30_NAME, EMPTY_NAME],
-        )?;
 
         let index_allocation = if allocation_attributes.is_empty() {
             None
@@ -375,22 +379,7 @@ impl<R: ReadAt> NtfsVolume<R> {
     /// 读取整个文件的无名 `$DATA` 流。
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let entry = self.lookup(path)?;
-        let size = self.entry_size(&entry)?;
-        let size = usize::try_from(size).map_err(|_| Error::Unsupported {
-            feature: "文件大小超出地址空间",
-        })?;
-
-        let mut data = Vec::new();
-        data.try_reserve_exact(size)
-            .map_err(|_| Error::Unsupported {
-                feature: "文件过大，无法一次性读入",
-            })?;
-        data.resize(size, 0);
-
-        let read = self.read_entry_data(&entry, 0, &mut data)?;
-        data.truncate(read);
-
-        Ok(data)
+        self.read_entry_stream_all(&entry, EMPTY_NAME)
     }
 
     /// 读取文件无名 `$DATA` 流的一段，返回实际读取的字节数。
@@ -409,29 +398,34 @@ impl<R: ReadAt> NtfsVolume<R> {
         let record = MftRecord::parse(&record_bytes)?;
         self.validate_sequence(&record, entry)?;
 
-        let standard = self
-            .resolve_attributes(
-                &record,
-                entry.file_reference.record_number,
-                ATTRIBUTE_STANDARD_INFORMATION,
-                &[EMPTY_NAME],
-            )?
-            .into_iter()
-            .find_map(|attribute| attribute.resident)
-            .map(|value| StandardInformation::parse(&value))
+        let attributes = self.resolve_attributes_matching(
+            &record,
+            entry.file_reference.record_number,
+            |kind, name| {
+                name.is_empty()
+                    && matches!(
+                        kind,
+                        ATTRIBUTE_STANDARD_INFORMATION
+                            | ATTRIBUTE_FILE_NAME
+                            | ATTRIBUTE_DATA
+                            | ATTRIBUTE_REPARSE_POINT
+                    )
+            },
+        )?;
+
+        let standard = attributes
+            .iter()
+            .find(|attribute| attribute.type_code == ATTRIBUTE_STANDARD_INFORMATION)
+            .and_then(|attribute| attribute.resident.as_deref())
+            .map(StandardInformation::parse)
             .transpose()?;
 
-        let names = self
-            .resolve_attributes(
-                &record,
-                entry.file_reference.record_number,
-                ATTRIBUTE_FILE_NAME,
-                &[EMPTY_NAME],
-            )?
-            .into_iter()
-            .filter_map(|attribute| attribute.resident)
+        let names = attributes
+            .iter()
+            .filter(|attribute| attribute.type_code == ATTRIBUTE_FILE_NAME)
+            .filter_map(|attribute| attribute.resident.as_deref())
             .map(|value| {
-                let file_name = FileName::parse(&value)?;
+                let file_name = FileName::parse(value)?;
 
                 Ok(FileNameInfo {
                     name: file_name.name_lossy(),
@@ -444,17 +438,12 @@ impl<R: ReadAt> NtfsVolume<R> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let reparse = self
-            .resolve_attributes(
-                &record,
-                entry.file_reference.record_number,
-                ATTRIBUTE_REPARSE_POINT,
-                &[EMPTY_NAME],
-            )?
-            .into_iter()
-            .find_map(|attribute| attribute.resident)
+        let reparse = attributes
+            .iter()
+            .find(|attribute| attribute.type_code == ATTRIBUTE_REPARSE_POINT)
+            .and_then(|attribute| attribute.resident.as_deref())
             .map(|value| {
-                let reparse = ReparsePoint::parse(&value)?;
+                let reparse = ReparsePoint::parse(value)?;
                 let target = reparse.target()?;
 
                 Ok::<_, Error>(ReparsePointInfo {
@@ -470,22 +459,24 @@ impl<R: ReadAt> NtfsVolume<R> {
         let (data_size, allocated_size) = if is_directory {
             (0, 0)
         } else {
-            match self.resolve_stream(
-                &record,
-                entry.file_reference.record_number,
-                ATTRIBUTE_DATA,
-                &[EMPTY_NAME],
-            ) {
-                Ok(ResolvedStream::Resident { value, .. }) => {
-                    (value.len() as u64, value.len() as u64)
+            let data_attributes: Vec<_> = attributes
+                .into_iter()
+                .filter(|attribute| attribute.type_code == ATTRIBUTE_DATA)
+                .collect();
+
+            if data_attributes.is_empty() {
+                (0, 0)
+            } else {
+                match resolve_stream_attributes(data_attributes)? {
+                    ResolvedStream::Resident { value, .. } => {
+                        (value.len() as u64, value.len() as u64)
+                    }
+                    ResolvedStream::NonResident {
+                        data_size,
+                        allocated_size,
+                        ..
+                    } => (data_size, allocated_size),
                 }
-                Ok(ResolvedStream::NonResident {
-                    data_size,
-                    allocated_size,
-                    ..
-                }) => (data_size, allocated_size),
-                Err(Error::AttributeNotFound { .. }) => (0, 0),
-                Err(error) => return Err(error),
             }
         };
 
@@ -654,20 +645,37 @@ impl<R: ReadAt> NtfsVolume<R> {
         })
     }
 
-    fn entry_size(&mut self, entry: &DirEntry) -> Result<u64> {
+    fn read_entry_stream_all(&mut self, entry: &DirEntry, name: &[u8]) -> Result<Vec<u8>> {
         let record_bytes = self.read_mft_record(entry.file_reference.record_number)?;
         let record = MftRecord::parse(&record_bytes)?;
         self.validate_reference(&record, entry)?;
 
-        match self.resolve_stream(
+        let stream = self.resolve_stream(
             &record,
             entry.file_reference.record_number,
             ATTRIBUTE_DATA,
-            &[EMPTY_NAME],
-        )? {
-            ResolvedStream::Resident { value, .. } => Ok(value.len() as u64),
-            ResolvedStream::NonResident { data_size, .. } => Ok(data_size),
-        }
+            &[name],
+        )?;
+
+        let size = match &stream {
+            ResolvedStream::Resident { value, .. } => value.len() as u64,
+            ResolvedStream::NonResident { data_size, .. } => *data_size,
+        };
+        let size = usize::try_from(size).map_err(|_| Error::Unsupported {
+            feature: "文件大小超出地址空间",
+        })?;
+
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| Error::Unsupported {
+                feature: "文件过大，无法一次性读入",
+            })?;
+        data.resize(size, 0);
+
+        let read = self.read_stream_data(stream, 0, &mut data)?;
+        data.truncate(read);
+
+        Ok(data)
     }
 
     fn resolve_attributes(
@@ -677,8 +685,8 @@ impl<R: ReadAt> NtfsVolume<R> {
         type_code: u32,
         names: &[&[u8]],
     ) -> Result<Vec<ResolvedAttribute>> {
-        self.resolve_attributes_with(record, record_number, type_code, |name| {
-            name_matches(name, names)
+        self.resolve_attributes_matching(record, record_number, |kind, name| {
+            kind == type_code && name_matches(name, names)
         })
     }
 
@@ -688,27 +696,24 @@ impl<R: ReadAt> NtfsVolume<R> {
         record_number: u64,
         type_code: u32,
     ) -> Result<Vec<ResolvedAttribute>> {
-        self.resolve_attributes_with(record, record_number, type_code, |_| true)
+        self.resolve_attributes_matching(record, record_number, |kind, _| kind == type_code)
     }
 
-    fn resolve_attributes_with<F>(
+    fn resolve_attributes_matching<F>(
         &mut self,
         record: &MftRecord<'_>,
         record_number: u64,
-        type_code: u32,
-        matches_name: F,
+        matches: F,
     ) -> Result<Vec<ResolvedAttribute>>
     where
-        F: Fn(&[u8]) -> bool,
+        F: Fn(u32, &[u8]) -> bool,
     {
         let mut resolved = Vec::new();
 
         for attribute in record.attributes() {
             let attribute = attribute?;
 
-            if attribute.header().type_code == type_code
-                && matches_name(attribute.name_bytes())
-            {
+            if matches(attribute.header().type_code, attribute.name_bytes()) {
                 resolved.push(ResolvedAttribute::from_attribute(&attribute)?);
             }
         }
@@ -731,56 +736,67 @@ impl<R: ReadAt> NtfsVolume<R> {
         };
 
         let list = AttributeList::parse(value)?;
-        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
 
         for entry in list.entries() {
             let entry = entry?;
 
-            if entry.type_code != type_code || !matches_name(entry.name) {
+            if entry.file_reference.record_number == record_number
+                || !matches(entry.type_code, entry.name)
+            {
                 continue;
             }
 
-            if entry.file_reference.record_number == record_number {
-                continue;
-            }
+            entries.push(entry);
+        }
 
-            if !seen.insert((
-                entry.file_reference.record_number,
-                entry.attribute_id,
-                entry.lowest_vcn,
-            )) {
-                continue;
-            }
+        entries.sort_by_key(|entry| entry.file_reference.record_number);
 
-            let extension_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+        let mut seen = HashSet::new();
+        let mut index = 0;
+
+        while index < entries.len() {
+            let extension_number = entries[index].file_reference.record_number;
+            let extension_bytes = self.read_mft_record(extension_number)?;
             let extension = MftRecord::parse(&extension_bytes)?;
 
-            if extension.header().sequence_number != entry.file_reference.sequence_number {
-                return Err(Error::StaleReference {
-                    record_number: entry.file_reference.record_number,
-                });
-            }
+            while index < entries.len()
+                && entries[index].file_reference.record_number == extension_number
+            {
+                let entry = &entries[index];
+                index += 1;
 
-            let mut found = false;
-
-            for attribute in extension.attributes() {
-                let attribute = attribute?;
-
-                if attribute.header().type_code == entry.type_code
-                    && attribute.header().attribute_id == entry.attribute_id
-                    && matches_name(attribute.name_bytes())
-                    && attribute_lowest_vcn(&attribute) == entry.lowest_vcn
-                {
-                    resolved.push(ResolvedAttribute::from_attribute(&attribute)?);
-                    found = true;
-                    break;
+                if extension.header().sequence_number != entry.file_reference.sequence_number {
+                    return Err(Error::StaleReference {
+                        record_number: extension_number,
+                    });
                 }
-            }
 
-            if !found {
-                return Err(Error::AttributeNotFound {
-                    name: "ATTRIBUTE_LIST 指向的属性",
-                });
+                if !seen.insert((extension_number, entry.attribute_id, entry.lowest_vcn)) {
+                    continue;
+                }
+
+                let mut found = false;
+
+                for attribute in extension.attributes() {
+                    let attribute = attribute?;
+
+                    if attribute.header().type_code == entry.type_code
+                        && attribute.header().attribute_id == entry.attribute_id
+                        && matches(attribute.header().type_code, attribute.name_bytes())
+                        && attribute_lowest_vcn(&attribute) == entry.lowest_vcn
+                    {
+                        resolved.push(ResolvedAttribute::from_attribute(&attribute)?);
+                        found = true;
+                        break;
+                    }
+                }
+
+                if !found {
+                    return Err(Error::AttributeNotFound {
+                        name: "ATTRIBUTE_LIST 指向的属性",
+                    });
+                }
             }
         }
 
@@ -826,23 +842,11 @@ impl<R: ReadAt> NtfsVolume<R> {
 
     fn load_upcase(&mut self) -> Result<Vec<u16>> {
         let entry = self.record_entry(10)?;
-        let size = self.entry_size(&entry)?;
-        let size = usize::try_from(size).map_err(|_| Error::Unsupported {
-            feature: "$UpCase 表大小",
-        })?;
+        let bytes = self.read_entry_stream_all(&entry, EMPTY_NAME)?;
 
-        if size != 128 * 1024 {
+        if bytes.len() != 128 * 1024 {
             return Err(Error::Unsupported {
                 feature: "$UpCase 表大小不是 128 KiB",
-            });
-        }
-
-        let mut bytes = vec![0u8; size];
-        let read = self.read_entry_data(&entry, 0, &mut bytes)?;
-
-        if read != size {
-            return Err(Error::Unsupported {
-                feature: "$UpCase 表读取不完整",
             });
         }
 
@@ -932,6 +936,15 @@ impl<R: ReadAt> NtfsVolume<R> {
             &[name],
         )?;
 
+        self.read_stream_data(stream, offset, buf)
+    }
+
+    fn read_stream_data(
+        &mut self,
+        stream: ResolvedStream,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
         let flags = match &stream {
             ResolvedStream::Resident { flags, .. } => *flags,
             ResolvedStream::NonResident { flags, .. } => *flags,
@@ -1431,6 +1444,7 @@ fn validate_geometry(geometry: &NtfsVolumeData, boot: &BootSector) -> Result<()>
 }
 
 struct ResolvedAttribute {
+    type_code: u32,
     name: String,
     lowest_vcn: u64,
     flags: u16,
@@ -1441,6 +1455,7 @@ struct ResolvedAttribute {
 
 impl ResolvedAttribute {
     fn from_attribute(attribute: &Attribute<'_>) -> Result<Self> {
+        let type_code = attribute.header().type_code;
         let name = attribute.name_lossy();
         let data = attribute.header().data;
         let flags = attribute.header().flags;
@@ -1452,6 +1467,7 @@ impl ResolvedAttribute {
                 })?;
 
                 Ok(Self {
+                    type_code,
                     name,
                     lowest_vcn: 0,
                     flags,
@@ -1466,6 +1482,7 @@ impl ResolvedAttribute {
                 })?;
 
                 Ok(Self {
+                    type_code,
                     name,
                     lowest_vcn: lowest_vcn as u64,
                     flags,
