@@ -146,6 +146,22 @@ let records = parse_page_records(record_page_bytes, &record_page, &restart.area)
 
 目前只解析页面头、重启区、记录页和日志记录头，不做 redo/undo 重放。
 
+## 应用层边界
+
+这个仓库只提供只读访问原语，不提供完整搜索产品需要的应用层能力。
+
+| 需求 | 归属 |
+|---|---|
+| 全卷文件名索引、子串/前缀搜索、排序和权重 | 应用层 |
+| 索引持久化、冷启动、USN checkpoint | 应用层 |
+| 长期运行的文件监听服务 | 应用层 |
+| QuickLauncher 热键、窗口和启动逻辑 | 应用层 |
+| 文件管理器 UI、图标、缩略图、拖放 | 应用层 |
+| 复制、移动、删除、回收站、右键菜单 | Windows Shell API |
+| NTFS 解析、MFT 批量扫描、USN 读取、文件流读取 | 本仓库 |
+
+`ntfs` 不缓存 MFT 记录或索引块，也不维护全卷索引；索引和缓存应由应用层持有。
+
 ## 设计约束
 
 - 只读：没有创建、删除、重命名、写数据或日志重放。
@@ -157,8 +173,11 @@ let records = parse_page_records(record_page_bytes, &record_page, &restart.area)
 ## 验证
 
 ```text
-cargo test -p ntfs-core -p ntfs -p ntfs-recovery
-cargo clippy -p ntfs-core -p ntfs -p ntfs-recovery --all-targets -- -D warnings
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo clippy -p ntfs-core -p ntfs -p ntfs-win32 -p ntfs-recovery --all-targets -- -D warnings
 ```
 
 真实卷集成测试使用系统盘，没有管理员权限时会跳过。
+
+批量 MFT 扫描建议在真实卷上单独验证吞吐和内存占用；`scan_mft_batched` 复用批次缓冲，但批次大小需要按目标机器和索引内存预算调整。

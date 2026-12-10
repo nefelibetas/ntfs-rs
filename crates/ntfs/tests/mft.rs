@@ -332,8 +332,14 @@ fn opens_system_volume_and_reads_mft() {
                 .scan_usn_collect(Some(journal.next_usn), UsnReadOptions::default())
                 .expect("USN 自动收集失败");
             assert_eq!(collected.journal_id, journal.journal_id);
-            assert!(collected.events.is_empty());
-            assert_eq!(collected.next_usn, journal.next_usn);
+            assert!(collected.next_usn >= journal.next_usn);
+            assert!(
+                collected
+                    .events
+                    .iter()
+                    .all(|event| event.usn >= journal.next_usn),
+                "从 journal.next_usn 之后收集的事件不应早于起点"
+            );
         }
         Err(ntfs::Error::Win32(Win32Error::JournalNotActive)) => {
             eprintln!("跳过 USN 测试：系统盘没有启用的 USN 日志");
