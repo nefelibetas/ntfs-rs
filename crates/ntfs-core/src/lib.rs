@@ -21,6 +21,7 @@ mod fixup;
 mod index;
 mod record;
 mod runlist;
+mod usn;
 mod util;
 
 pub use attribute::{
@@ -41,3 +42,4 @@ pub use index::{
 };
 pub use record::{MftRecord, RecordHeader, FILE_RECORD_HEADER_SIZE};
 pub use runlist::{DataRun, Runlist};
+pub use usn::{reason as usn_reason, FileId, UsnRecord, UsnRecordIter};

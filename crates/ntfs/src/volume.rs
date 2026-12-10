@@ -2,13 +2,14 @@ use std::collections::HashSet;
 
 use ntfs_core::{
     apply_fixup, Attribute, AttributeData, AttributeList, BootSector, FileReference,
-    IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, Runlist,
-    ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA, ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT,
-    BOOT_SECTOR_SIZE,
+    IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, Runlist, UsnRecordIter,
+    ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ALLOCATION,
+    ATTRIBUTE_INDEX_ROOT, BOOT_SECTOR_SIZE,
 };
-use ntfs_win32::{NtfsVolumeData, RawVolume};
+use ntfs_win32::{NtfsVolumeData, RawVolume, UsnCursor, UsnReadOptions};
 
 use crate::error::{Error, Result};
+use crate::usn::{UsnBatch, UsnEvent};
 
 /// 防御异常索引头导致巨量分配。
 const MAX_INDEX_BLOCK_SIZE: usize = 16 * 1024 * 1024;
@@ -83,6 +84,59 @@ impl NtfsVolume<RawVolume> {
             mft_runs,
             record_size,
             upcase: None,
+        })
+    }
+
+    /// 查询当前卷的 USN 日志元数据。
+    pub fn usn_journal(&mut self) -> Result<ntfs_win32::UsnJournalData> {
+        Ok(self.reader.usn_query()?)
+    }
+
+    /// 从指定 USN 开始读取一批变更记录。
+    ///
+    /// `since` 为 `None` 时从日志当前末尾开始，只返回之后的新事件；
+    /// 起点早于 `first_usn` 时从 `first_usn` 开始并把 `wrapped` 置为 `true`。
+    /// 缓冲区不足时返回的事件可能为空，`next_usn` 可用于扩大缓冲后重试。
+    pub fn scan_usn(
+        &mut self,
+        since: Option<i64>,
+        options: UsnReadOptions,
+        buffer: &mut [u8],
+    ) -> Result<UsnBatch> {
+        let journal = self.reader.usn_query()?;
+        let requested = since.unwrap_or(journal.next_usn);
+        let start = requested
+            .max(journal.first_usn)
+            .min(journal.next_usn);
+        let wrapped = requested < journal.first_usn;
+        let cursor = UsnCursor {
+            journal_id: journal.journal_id,
+            next_usn: start,
+        };
+
+        let read = self.reader.usn_read(&cursor, options, buffer)?;
+        let mut events = Vec::new();
+
+        for record in UsnRecordIter::new(read.records) {
+            let record = record?;
+
+            events.push(UsnEvent {
+                usn: record.usn,
+                timestamp: record.timestamp,
+                reason: record.reason,
+                file_id: record.file_reference,
+                parent_file_id: record.parent_file_reference,
+                name: record.name_lossy(),
+                file_attributes: record.file_attributes,
+            });
+        }
+
+        Ok(UsnBatch {
+            journal_id: journal.journal_id,
+            first_usn: journal.first_usn,
+            next_usn: read.next_usn,
+            wrapped,
+            events,
         })
     }
 }
@@ -323,6 +377,92 @@ impl<R: ReadAt> NtfsVolume<R> {
         buf: &mut [u8],
     ) -> Result<usize> {
         self.read_entry_data(entry, offset, buf)
+    }
+
+    /// 用 USN 事件里的父引用和名称解析当前路径。
+    ///
+    /// 删除/重命名后父目录可能已变化，解析失败时返回错误。
+    pub fn resolve_usn_path(&mut self, event: &UsnEvent) -> Result<String> {
+        let parent = event
+            .parent_file_reference()
+            .ok_or(Error::Unsupported {
+                feature: "128 位 USN 父文件 ID",
+            })?;
+        let parent_path = self.path_of_directory(parent)?;
+
+        if parent_path.is_empty() {
+            Ok(event.name.clone())
+        } else {
+            Ok(format!("{parent_path}\\{}", event.name))
+        }
+    }
+
+    fn path_of_directory(&mut self, reference: FileReference) -> Result<String> {
+        let mut components = Vec::new();
+        let mut current = reference;
+        let mut seen = HashSet::new();
+
+        for _ in 0..256 {
+            if current.record_number == 5 {
+                components.reverse();
+                return Ok(components.join("\\"));
+            }
+
+            if !seen.insert(current.record_number) {
+                return Err(Error::Unsupported {
+                    feature: "目录父引用成环",
+                });
+            }
+
+            let record_bytes = self.read_mft_record(current.record_number)?;
+            let record = MftRecord::parse(&record_bytes)?;
+
+            if record.header().sequence_number != current.sequence_number {
+                return Err(Error::StaleReference {
+                    record_number: current.record_number,
+                });
+            }
+
+            if !record.header().is_directory() {
+                return Err(Error::Unsupported {
+                    feature: "USN 父引用不是目录",
+                });
+            }
+
+            let mut chosen = None;
+            let mut fallback = None;
+
+            for attribute in record.attributes() {
+                let attribute = attribute?;
+
+                if attribute.header().type_code != ATTRIBUTE_FILE_NAME {
+                    continue;
+                }
+
+                let file_name = attribute.as_file_name()?;
+                let value = (file_name.name_lossy(), file_name.parent);
+
+                if file_name.namespace.is_win32() {
+                    chosen = Some(value);
+                    break;
+                }
+
+                if fallback.is_none() {
+                    fallback = Some(value);
+                }
+            }
+
+            let (name, parent) = chosen.or(fallback).ok_or(Error::AttributeNotFound {
+                name: "$FILE_NAME",
+            })?;
+
+            components.push(name);
+            current = parent;
+        }
+
+        Err(Error::Unsupported {
+            feature: "目录层级过深",
+        })
     }
 
     fn entry_size(&mut self, entry: &DirEntry) -> Result<u64> {

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use ntfs::{DirEntry, NtfsVolume};
 use ntfs_core::{FileReference, MftRecord, Namespace, ATTRIBUTE_DATA};
-use ntfs_win32::{volumes, Error as Win32Error};
+use ntfs_win32::{volumes, Error as Win32Error, UsnReadOptions};
 
 fn system_volume() -> ntfs_win32::Volume {
     let system_letter = std::env::var("SystemDrive")
@@ -137,6 +137,47 @@ fn opens_system_volume_and_reads_mft() {
     assert_eq!(table.len(), 65536);
     assert_eq!(table['a' as usize], 'A' as u16);
     assert_eq!(table['s' as usize], 'S' as u16);
+
+    match ntfs.usn_journal() {
+        Ok(journal) => {
+            let mut buffer = vec![0u8; 64 * 1024];
+            let batch = ntfs
+                .scan_usn(
+                    Some(journal.first_usn),
+                    UsnReadOptions::default(),
+                    &mut buffer,
+                )
+                .expect("扫描 USN 失败");
+
+            assert_eq!(batch.journal_id, journal.journal_id);
+            assert!(batch.next_usn >= journal.first_usn);
+
+            for event in &batch.events {
+                assert!(!event.name.is_empty(), "USN 事件名称不应为空");
+            }
+
+            let mut resolved = 0;
+
+            for event in batch.events.iter().take(16) {
+                if let Ok(path) = ntfs.resolve_usn_path(event) {
+                    assert!(
+                        path.ends_with(&event.name),
+                        "USN 路径与名称不一致: {path} / {}",
+                        event.name
+                    );
+                    resolved += 1;
+                }
+            }
+
+            if !batch.events.is_empty() {
+                assert!(resolved > 0, "至少应能解析一个 USN 事件路径");
+            }
+        }
+        Err(ntfs::Error::Win32(Win32Error::JournalNotActive)) => {
+            eprintln!("跳过 USN 测试：系统盘没有启用的 USN 日志");
+        }
+        Err(error) => panic!("查询 USN 日志失败: {error}"),
+    }
 
     assert!(matches!(
         ntfs.lookup("$Boot\\x"),

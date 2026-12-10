@@ -4,7 +4,9 @@
 //! 组合起来：读取引导扇区、定位 MFT、按记录号读取 MFT 记录。
 
 mod error;
+mod usn;
 mod volume;
 
 pub use error::{Error, Result};
+pub use usn::{UsnBatch, UsnEvent};
 pub use volume::{DirEntry, NtfsVolume, ReadAt};
