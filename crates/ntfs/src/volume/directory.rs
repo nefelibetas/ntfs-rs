@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use ntfs_core::{
-    apply_fixup, IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, Runlist,
+    apply_fixup, FileReference, IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, Runlist,
     ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT,
 };
 
@@ -37,7 +37,30 @@ impl<R: ReadAt> NtfsVolume<R> {
     /// 共同组成；这里会遍历所有可达的 INDX 块，并合并属性列表里的扩展记录。
     pub fn list_directory(&mut self, index: u64) -> Result<Vec<DirEntry>> {
         let (root_value, index_allocation) = self.index_layout(index, None)?;
-        let index_root = IndexRoot::parse(&root_value)?;
+        self.collect_directory(&root_value, index_allocation)
+    }
+
+    /// 按文件引用枚举目录，并校验序列号。
+    pub fn list_directory_at(&mut self, reference: FileReference) -> Result<Vec<DirEntry>> {
+        let (root_value, index_allocation) =
+            self.index_layout(reference.record_number, Some(reference.sequence_number))?;
+        self.collect_directory(&root_value, index_allocation)
+    }
+
+    /// 按路径枚举目录。
+    ///
+    /// 路径中的重解析点不会被跟随；需要跟随时先调用 `lookup_following`。
+    pub fn list_directory_path(&mut self, path: &str) -> Result<Vec<DirEntry>> {
+        let entry = self.lookup(path)?;
+        self.list_directory_at(entry.file_reference)
+    }
+
+    fn collect_directory(
+        &mut self,
+        root_value: &[u8],
+        index_allocation: Option<Runlist>,
+    ) -> Result<Vec<DirEntry>> {
+        let index_root = IndexRoot::parse(root_value)?;
         let block_size = index_root.index_block_size as usize;
         let bytes_per_cluster = self.boot.bytes_per_cluster as u64;
         let vcn_unit = if bytes_per_cluster <= block_size as u64 {

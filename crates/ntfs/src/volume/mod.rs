@@ -153,6 +153,18 @@ impl<R: ReadAt> NtfsVolume<R> {
         })
     }
 
+    /// 从读取器读取引导扇区并打开卷。
+    ///
+    /// 适合磁盘镜像；真实卷仍建议使用 `open` 或 `open_volume`，
+    /// 以便通过 `FSCTL` 交叉校验几何信息并保留卷身份。
+    pub fn open_reader(mut reader: R) -> Result<Self> {
+        let mut boot_bytes = [0u8; BOOT_SECTOR_SIZE];
+        reader.read_exact_at(0, &mut boot_bytes)?;
+        let boot = BootSector::parse(&boot_bytes)?;
+
+        Self::open_with_boot(reader, boot)
+    }
+
     pub fn boot(&self) -> &BootSector {
         &self.boot
     }
