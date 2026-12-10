@@ -42,6 +42,8 @@ pub use index::{
     IndexEntry, IndexEntryIter, IndexRoot, IndxBlock, INDEX_ENTRY_END, INDEX_ENTRY_NODE,
 };
 pub use record::{MftRecord, RecordHeader, FILE_RECORD_HEADER_SIZE};
-pub use reparse::{ReparsePoint, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
+pub use reparse::{
+    ReparsePoint, ReparseTarget, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+};
 pub use runlist::{DataRun, Runlist};
 pub use usn::{reason as usn_reason, FileId, UsnRecord, UsnRecordIter};

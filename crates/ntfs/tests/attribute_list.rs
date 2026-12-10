@@ -245,10 +245,28 @@ fn image() -> Vec<u8> {
     let list_attribute = resident_attribute(ATTRIBUTE_ATTRIBUTE_LIST, &[], &list_value, 10);
     let base_data = non_resident_data(1, 0, 0, 1, BASE_LCN as u8, 1024, 1024);
     let alt_data = resident_attribute(ATTRIBUTE_DATA, &alt_name, b"ADS!", 3);
-    let mut reparse_value = vec![0u8; 12];
+    let substitute = "sub"
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect::<Vec<u8>>();
+    let print = "print"
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect::<Vec<u8>>();
+    let mut reparse_data = vec![0u8; 12 + substitute.len() + print.len()];
+    put_u16(&mut reparse_data, 0, 0);
+    put_u16(&mut reparse_data, 2, substitute.len() as u16);
+    put_u16(&mut reparse_data, 4, substitute.len() as u16);
+    put_u16(&mut reparse_data, 6, print.len() as u16);
+    put_u32(&mut reparse_data, 8, 1);
+    reparse_data[12..12 + substitute.len()].copy_from_slice(&substitute);
+    reparse_data[12 + substitute.len()..].copy_from_slice(&print);
+
+    let mut reparse_value = vec![0u8; 8 + reparse_data.len()];
     put_u32(&mut reparse_value, 0, 0xA000_000C);
-    put_u16(&mut reparse_value, 4, 4);
-    reparse_value[8..12].copy_from_slice(&[1, 2, 3, 4]);
+    put_u16(&mut reparse_value, 4, reparse_data.len() as u16);
+    reparse_value[8..].copy_from_slice(&reparse_data);
+
     let reparse_attribute =
         resident_attribute(ATTRIBUTE_REPARSE_POINT, &[], &reparse_value, 4);
     let base_record = build_record(
@@ -316,5 +334,9 @@ fn reads_stream_across_attribute_list_extents() {
     let info = volume.file_info(&entry).expect("读取文件信息失败");
     let reparse = info.reparse.expect("应有重解析点");
     assert_eq!(reparse.tag, 0xA000_000C);
-    assert_eq!(reparse.data, vec![1, 2, 3, 4]);
+
+    let target = reparse.target.expect("应有符号链接目标");
+    assert_eq!(target.substitute_name, "sub");
+    assert_eq!(target.print_name, "print");
+    assert_eq!(target.symlink_flags, Some(1));
 }

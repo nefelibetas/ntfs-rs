@@ -420,10 +420,12 @@ impl<R: ReadAt> NtfsVolume<R> {
             .find_map(|attribute| attribute.resident)
             .map(|value| {
                 let reparse = ReparsePoint::parse(&value)?;
+                let target = reparse.target()?;
 
                 Ok::<_, Error>(ReparsePointInfo {
                     tag: reparse.tag,
                     data: reparse.data.to_vec(),
+                    target,
                 })
             })
             .transpose()?;

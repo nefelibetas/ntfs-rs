@@ -1,10 +1,11 @@
-use ntfs_core::{FileReference, Namespace, StandardInformation};
+use ntfs_core::{FileReference, Namespace, ReparseTarget, StandardInformation};
 
 /// 文件的重解析点信息。
 #[derive(Clone, Debug)]
 pub struct ReparsePointInfo {
     pub tag: u32,
     pub data: Vec<u8>,
+    pub target: Option<ReparseTarget>,
 }
 
 /// 文件的元数据视图。

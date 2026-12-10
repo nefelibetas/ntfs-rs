@@ -10,5 +10,6 @@ mod volume;
 
 pub use error::{Error, Result};
 pub use file::{DataStreamInfo, FileInfo, FileNameInfo, ReparsePointInfo};
+pub use ntfs_core::ReparseTarget;
 pub use usn::{UsnBatch, UsnEvent};
 pub use volume::{DirEntry, NtfsVolume, ReadAt};
