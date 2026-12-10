@@ -22,6 +22,7 @@ mod mft;
 mod scan;
 
 pub use data::DataStream;
+pub use mft::{MftIter, MftRecordBuffer};
 
 use mft::{bootstrap, validate_geometry};
 
@@ -71,6 +72,8 @@ pub struct NtfsVolume<R = RawVolume> {
     boot: BootSector,
     mft_runs: Runlist,
     record_size: usize,
+    mft_data_size: u64,
+    mft_record_count: u64,
     /// 懒加载的 `$UpCase` 表，65536 个 UTF-16 大写映射。
     upcase: Option<Vec<u16>>,
 }
@@ -85,13 +88,20 @@ impl NtfsVolume<RawVolume> {
 
         validate_geometry(&geometry, &boot)?;
 
-        let (mft_runs, record_size) = bootstrap(&mut raw, &boot)?;
+        let (mft_runs, record_size, mft_data_size) = bootstrap(&mut raw, &boot)?;
+        let mft_record_count = if record_size == 0 {
+            0
+        } else {
+            mft_data_size / record_size as u64
+        };
 
         Ok(Self {
             reader: raw,
             boot,
             mft_runs,
             record_size,
+            mft_data_size,
+            mft_record_count,
             upcase: None,
         })
     }
@@ -103,13 +113,20 @@ impl<R: ReadAt> NtfsVolume<R> {
     /// 这个入口不做 `FSCTL_GET_NTFS_VOLUME_DATA` 交叉校验，适合内存镜像测试
     /// 或已经通过其他方式拿到几何信息的调用方。
     pub fn open_with_boot(mut reader: R, boot: BootSector) -> Result<Self> {
-        let (mft_runs, record_size) = bootstrap(&mut reader, &boot)?;
+        let (mft_runs, record_size, mft_data_size) = bootstrap(&mut reader, &boot)?;
+        let mft_record_count = if record_size == 0 {
+            0
+        } else {
+            mft_data_size / record_size as u64
+        };
 
         Ok(Self {
             reader,
             boot,
             mft_runs,
             record_size,
+            mft_data_size,
+            mft_record_count,
             upcase: None,
         })
     }

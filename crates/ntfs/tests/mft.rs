@@ -74,6 +74,25 @@ fn opens_system_volume_and_reads_mft() {
     assert_eq!(root.header().record_number, 5);
     assert!(root.header().is_directory(), "记录 5 应为目录");
 
+    assert!(ntfs.mft_record_count() > 16, "MFT 记录数异常");
+    assert_eq!(
+        ntfs.mft_data_size() / ntfs.record_size() as u64,
+        ntfs.mft_record_count()
+    );
+
+    let mut records = ntfs.iter_mft_range(0, 2);
+    assert_eq!(records.len(), 2);
+
+    let first = records
+        .next()
+        .expect("MFT 迭代器为空")
+        .expect("读取 MFT 记录 0 失败");
+    assert_eq!(first.index(), 0);
+    assert!(!first.bytes().is_empty());
+    let first_record = first.parse().expect("解析 MFT 记录 0 失败");
+    assert_eq!(first_record.header().record_number, 0);
+
+
     let entries = ntfs.list_directory(5).expect("枚举根目录失败");
     assert!(!entries.is_empty(), "根目录不应为空");
     assert!(

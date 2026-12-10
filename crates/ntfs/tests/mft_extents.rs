@@ -211,6 +211,27 @@ fn bootstraps_segmented_mft() {
     assert_eq!(runs[1].vcn, 8);
     assert_eq!(runs[1].lcn, Some(EXT_LCN as u64));
 
+    assert_eq!(volume.mft_data_size(), MFT_DATA_SIZE);
+    assert_eq!(
+        volume.mft_record_count(),
+        MFT_DATA_SIZE / RECORD_SIZE as u64
+    );
+
+    let mut records = volume.iter_mft_range(0, 1);
+    let first = records
+        .next()
+        .expect("MFT 迭代器为空")
+        .expect("读取 MFT 记录 0 失败");
+    assert_eq!(first.index(), 0);
+    assert_eq!(
+        first
+            .parse()
+            .expect("解析 MFT 记录 0 失败")
+            .header()
+            .record_number,
+        0
+    );
+
     let record_bytes = volume
         .read_mft_record(TEST_RECORD)
         .expect("读取扩展 MFT 记录失败");
