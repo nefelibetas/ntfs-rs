@@ -7,6 +7,7 @@ use ntfs_core::{
 use ntfs_win32::NtfsVolumeData;
 
 use crate::error::{Error, Result};
+use crate::file::FileInfo;
 
 use super::attributes::{attribute_lowest_vcn, ResolvedAttribute};
 use super::data::read_stream;
@@ -18,6 +19,19 @@ impl<R: ReadAt> NtfsVolume<R> {
     /// 调用方随后可以用 `ntfs_core::MftRecord::parse` 解析。
     pub fn read_mft_record(&mut self, index: u64) -> Result<Vec<u8>> {
         read_mft_record_with_runs(
+            &mut self.reader,
+            &self.boot,
+            &self.mft_runs,
+            self.record_size,
+            index,
+        )
+    }
+
+    /// 读取 MFT 记录原始字节，不应用 USA fixup。
+    ///
+    /// 用于恢复损坏记录；调用方需要自行处理扇区尾的更新序列。
+    pub fn read_mft_record_raw(&mut self, index: u64) -> Result<Vec<u8>> {
+        read_mft_record_raw_with_runs(
             &mut self.reader,
             &self.boot,
             &self.mft_runs,
@@ -43,12 +57,92 @@ impl<R: ReadAt> NtfsVolume<R> {
         MftIter::new(self, 0, self.mft_record_count)
     }
 
+    /// 扫描所有未使用的 MFT 记录，返回可解析的候选恢复项。
+    ///
+    /// 单条记录读取或解析失败会跳过；没有 `$FILE_NAME` 的记录也会跳过。
+    /// 目录项同样返回，但其 `$DATA` 通常不可读。
+    pub fn scan_deleted(&mut self) -> Vec<RecoveryEntry> {
+        let count = self.mft_record_count;
+        let mut entries = Vec::new();
+
+        for index in 0..count {
+            let record_bytes = match self.read_mft_record(index) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            let record = match MftRecord::parse(&record_bytes) {
+                Ok(record) => record,
+                Err(_) => continue,
+            };
+
+            if record.header().is_in_use() {
+                continue;
+            }
+
+            let reference = FileReference {
+                record_number: index,
+                sequence_number: record.header().sequence_number,
+            };
+            let info = match self.file_info_at(reference) {
+                Ok(info) => info,
+                Err(_) => continue,
+            };
+
+            if info.names.is_empty() {
+                continue;
+            }
+
+            entries.push(RecoveryEntry { reference, info });
+        }
+
+        entries
+    }
+
     /// 遍历指定范围内的 MFT 记录。
     ///
     /// `start` 和 `end` 会被限制在 `0..=mft_record_count()`。
     pub fn iter_mft_range(&mut self, start: u64, end: u64) -> MftIter<'_, R> {
         MftIter::new(self, start, end)
     }
+
+    /// 扫描 MFT，回调中可以继续使用卷读取属性或数据。
+    ///
+    /// 单条记录读取失败会跳过；回调返回错误时立即停止。
+    pub fn scan_mft<F>(&mut self, visit: F) -> Result<()>
+    where
+        F: FnMut(&mut NtfsVolume<R>, u64, &[u8]) -> Result<()>,
+    {
+        self.scan_mft_range(0, self.mft_record_count, visit)
+    }
+
+    /// 扫描指定范围的 MFT 记录，回调中可以继续使用卷。
+    ///
+    /// 单条记录读取失败会跳过；回调返回错误时立即停止。
+    pub fn scan_mft_range<F>(&mut self, start: u64, end: u64, mut visit: F) -> Result<()>
+    where
+        F: FnMut(&mut NtfsVolume<R>, u64, &[u8]) -> Result<()>,
+    {
+        let end = end.min(self.mft_record_count);
+        let start = start.min(end);
+
+        for index in start..end {
+            let bytes = match self.read_mft_record(index) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+
+            visit(self, index, &bytes)?;
+        }
+
+        Ok(())
+    }
+}
+
+/// 一条未使用 MFT 记录对应的候选恢复项。
+#[derive(Clone, Debug)]
+pub struct RecoveryEntry {
+    pub reference: FileReference,
+    pub info: FileInfo,
 }
 
 /// 一条已读取并应用 fixup 的 MFT 记录。
@@ -121,22 +215,43 @@ impl<R: ReadAt> Iterator for MftIter<'_, R> {
 
 impl<R: ReadAt> ExactSizeIterator for MftIter<'_, R> {}
 
+fn load_record_zero<R: ReadAt>(reader: &mut R, boot: &BootSector) -> Result<Vec<u8>> {
+    if let Ok(bytes) = read_fixed_record(reader, boot, boot.mft_lcn)
+        && MftRecord::parse(&bytes).is_ok()
+    {
+        return Ok(bytes);
+    }
+
+    let bytes = read_fixed_record(reader, boot, boot.mft_mirror_lcn)?;
+    MftRecord::parse(&bytes)?;
+
+    Ok(bytes)
+}
+
+fn read_fixed_record<R: ReadAt>(
+    reader: &mut R,
+    boot: &BootSector,
+    lcn: u64,
+) -> Result<Vec<u8>> {
+    let offset = lcn
+        .checked_mul(boot.bytes_per_cluster as u64)
+        .ok_or(Error::Overflow {
+            context: "MFT record 0 offset",
+        })?;
+
+    let mut record = vec![0u8; boot.bytes_per_file_record as usize];
+    reader.read_exact_at(offset, &mut record)?;
+    apply_fixup(&mut record, boot.bytes_per_sector as usize)?;
+
+    Ok(record)
+}
+
 pub(super) fn bootstrap<R: ReadAt>(
     reader: &mut R,
     boot: &BootSector,
 ) -> Result<(Runlist, usize, u64)> {
     let record_size = boot.bytes_per_file_record as usize;
-    let mft_offset = boot
-        .mft_lcn
-        .checked_mul(boot.bytes_per_cluster as u64)
-        .ok_or(Error::Overflow {
-            context: "MFT offset",
-        })?;
-
-    let mut record_bytes = vec![0u8; record_size];
-    reader.read_exact_at(mft_offset, &mut record_bytes)?;
-    apply_fixup(&mut record_bytes, boot.bytes_per_sector as usize)?;
-
+    let record_bytes = load_record_zero(reader, boot)?;
     let record = MftRecord::parse(&record_bytes)?;
     let base_attributes = unnamed_data_attributes(&record)?;
     let data_size = mft_data_size(&base_attributes)?;
@@ -224,6 +339,19 @@ fn read_mft_record_with_runs<R: ReadAt>(
     record_size: usize,
     index: u64,
 ) -> Result<Vec<u8>> {
+    let mut record = read_mft_record_raw_with_runs(reader, boot, runs, record_size, index)?;
+    apply_fixup(&mut record, boot.bytes_per_sector as usize)?;
+
+    Ok(record)
+}
+
+fn read_mft_record_raw_with_runs<R: ReadAt>(
+    reader: &mut R,
+    boot: &BootSector,
+    runs: &Runlist,
+    record_size: usize,
+    index: u64,
+) -> Result<Vec<u8>> {
     let offset = index
         .checked_mul(record_size as u64)
         .ok_or(Error::Overflow {
@@ -238,7 +366,6 @@ fn read_mft_record_with_runs<R: ReadAt>(
         offset,
         &mut record,
     )?;
-    apply_fixup(&mut record, boot.bytes_per_sector as usize)?;
 
     Ok(record)
 }

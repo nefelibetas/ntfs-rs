@@ -65,6 +65,21 @@ impl<R: ReadAt> NtfsVolume<R> {
         self.read_entry_stream_all(&entry, &encoded)
     }
 
+    /// 读取 `$Bitmap` 的原始字节。
+    ///
+    /// 每个簇对应 1 bit，低位在前。调用方可以用 `ntfs_core::Bitmap`
+    /// 查询簇是否已分配。
+    pub fn read_cluster_bitmap(&mut self) -> Result<Vec<u8>> {
+        let record_bytes = self.read_mft_record(6)?;
+        let record = MftRecord::parse(&record_bytes)?;
+        let reference = FileReference {
+            record_number: 6,
+            sequence_number: record.header().sequence_number,
+        };
+
+        self.read_entry_stream_all_at(reference, EMPTY_NAME)
+    }
+
     fn open_data_stream_bytes(
         &mut self,
         reference: FileReference,

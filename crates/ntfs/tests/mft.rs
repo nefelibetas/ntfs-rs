@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use ntfs::{DirEntry, NtfsVolume};
-use ntfs_core::{FileReference, MftRecord, Namespace, ATTRIBUTE_DATA};
+use ntfs_core::{Bitmap, FileReference, MftRecord, Namespace, ATTRIBUTE_DATA};
 use ntfs_win32::{volumes, Error as Win32Error, UsnReadOptions};
 
 fn system_volume() -> ntfs_win32::Volume {
@@ -77,6 +77,25 @@ fn opens_system_volume_and_reads_mft() {
         ntfs.mft_data_size() / ntfs.record_size() as u64,
         ntfs.mft_record_count()
     );
+
+    let raw_record = ntfs
+        .read_mft_record_raw(0)
+        .expect("读取原始 MFT 记录 0 失败");
+    assert_eq!(raw_record.len(), ntfs.record_size());
+
+    let bitmap_bytes = ntfs.read_cluster_bitmap().expect("读取 $Bitmap 失败");
+    let bitmap = Bitmap::parse(&bitmap_bytes);
+    assert!(bitmap.len_bits() >= ntfs.boot().total_clusters);
+
+    let mut scanned = 0usize;
+    ntfs.scan_mft_range(0, 4, |volume, index, bytes| {
+        assert_eq!(bytes.len(), volume.record_size());
+        volume.read_mft_record_raw(index)?;
+        scanned += 1;
+        Ok(())
+    })
+    .expect("扫描 MFT 前四条记录失败");
+    assert!(scanned >= 2, "MFT 扫描回调执行次数异常");
 
     let mut records = ntfs.iter_mft_range(0, 2);
     assert_eq!(records.len(), 2);

@@ -203,6 +203,18 @@ fn image() -> Vec<u8> {
     data
 }
 
+fn image_with_mirror() -> Vec<u8> {
+    let mut data = image();
+    let primary = MFT_LCN as usize * CLUSTER_SIZE;
+    let mirror = 300usize * CLUSTER_SIZE;
+    let record0 = data[primary..primary + RECORD_SIZE].to_vec();
+
+    data[primary..primary + 4].copy_from_slice(b"BAD!");
+    data[mirror..mirror + RECORD_SIZE].copy_from_slice(&record0);
+
+    data
+}
+
 #[test]
 fn bootstraps_segmented_mft() {
     let boot = boot();
@@ -249,6 +261,22 @@ fn bootstraps_segmented_mft() {
 fn opens_boot_from_reader() {
     let volume = NtfsVolume::open_reader(MemoryImage { data: image() })
         .expect("从读取器打开合成卷失败");
+
+    assert_eq!(
+        volume.mft_record_count(),
+        MFT_DATA_SIZE / RECORD_SIZE as u64
+    );
+}
+
+#[test]
+fn falls_back_to_mft_mirror() {
+    let volume = NtfsVolume::open_with_boot(
+        MemoryImage {
+            data: image_with_mirror(),
+        },
+        boot(),
+    )
+    .expect("记录 0 损坏时应回退到 $MFTMirr");
 
     assert_eq!(
         volume.mft_record_count(),

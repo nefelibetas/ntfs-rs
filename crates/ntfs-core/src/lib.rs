@@ -14,6 +14,7 @@
 
 mod attribute;
 mod attribute_list;
+mod bitmap;
 mod boot;
 mod error;
 mod filename;
@@ -36,6 +37,7 @@ pub use attribute::{
 pub use attribute_list::{
     AttributeList, AttributeListEntry, AttributeListIter, ATTRIBUTE_LIST_HEADER_SIZE,
 };
+pub use bitmap::Bitmap;
 pub use boot::{BootSector, BOOT_SECTOR_SIZE};
 pub use error::{Error, Result};
 pub use filename::{FileReference, FileName, Namespace, StandardInformation};

@@ -10,6 +10,8 @@ mod volume;
 
 pub use error::{Error, Result};
 pub use file::{DataStreamInfo, FileInfo, FileNameInfo, ReparsePointInfo, VolumeInfo};
-pub use ntfs_core::{FileReference, ReparseTarget};
+pub use ntfs_core::{Bitmap, FileReference, ReparseTarget};
 pub use usn::{UsnBatch, UsnEvent};
-pub use volume::{DataStream, DirEntry, MftIter, MftRecordBuffer, NtfsVolume, ReadAt};
+pub use volume::{
+    DataStream, DirEntry, MftIter, MftRecordBuffer, NtfsVolume, ReadAt, RecoveryEntry,
+};

@@ -1,7 +1,10 @@
 //! 合成镜像验证相对符号链接的路径跟随。
 
 use ntfs::{Error, NtfsVolume, ReadAt};
-use ntfs_core::{BootSector, FileReference, ATTRIBUTE_DATA, ATTRIBUTE_INDEX_ROOT, ATTRIBUTE_REPARSE_POINT};
+use ntfs_core::{
+    BootSector, FileReference, ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ROOT,
+    ATTRIBUTE_REPARSE_POINT,
+};
 
 const SECTOR_SIZE: usize = 512;
 const CLUSTER_SIZE: usize = 512;
@@ -14,6 +17,7 @@ const SEQUENCE: u16 = 1;
 const ROOT_RECORD: u64 = 5;
 const LINK_RECORD: u64 = 20;
 const REAL_RECORD: u64 = 21;
+const DELETED_RECORD: u64 = 22;
 
 struct MemoryImage {
     data: Vec<u8>,
@@ -275,6 +279,22 @@ fn image_with_reparse(substitute: &str, flags: u32) -> Vec<u8> {
         REAL_RECORD,
         &build_record(REAL_RECORD as u32, 1, &[]),
     );
+    install_record(
+        &mut data,
+        DELETED_RECORD,
+        &build_record(
+            DELETED_RECORD as u32,
+            0,
+            &[
+                resident_attribute(
+                    ATTRIBUTE_FILE_NAME,
+                    &file_name_value("deleted.bin", 0),
+                    1,
+                ),
+                resident_attribute(ATTRIBUTE_DATA, b"deleted data", 2),
+            ],
+        ),
+    );
 
     data
 }
@@ -322,4 +342,30 @@ fn follows_relative_symlink() {
         volume.lookup_following("link", 0),
         Err(Error::Unsupported { .. })
     ));
+}
+
+#[test]
+fn scans_deleted_record_and_reads_data() {
+    let boot = boot();
+    let mut volume = NtfsVolume::open_with_boot(MemoryImage { data: image() }, boot)
+        .expect("打开合成卷失败");
+
+    let deleted = volume.scan_deleted();
+    let entry = deleted
+        .iter()
+        .find(|entry| entry.reference.record_number == DELETED_RECORD)
+        .expect("没有找到删除记录");
+
+    assert_eq!(entry.info.names[0].name, "deleted.bin");
+    assert_eq!(entry.info.data_size, b"deleted data".len() as u64);
+
+    let stream = volume
+        .open_data_stream_at(entry.reference)
+        .expect("打开删除记录数据流失败");
+    let mut data = vec![0u8; entry.info.data_size as usize];
+    let read = stream
+        .read(&mut volume, 0, &mut data)
+        .expect("读取删除记录数据失败");
+
+    assert_eq!(&data[..read], b"deleted data");
 }
