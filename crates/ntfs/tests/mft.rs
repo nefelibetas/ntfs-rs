@@ -25,16 +25,14 @@ fn system_volume() -> ntfs_win32::Volume {
 fn opens_system_volume_and_reads_mft() {
     let volume = system_volume();
 
-    let raw = match volume.open_raw() {
-        Ok(raw) => raw,
-        Err(Win32Error::AccessDenied { .. }) => {
+    let mut ntfs = match NtfsVolume::open_volume(&volume) {
+        Ok(ntfs) => ntfs,
+        Err(ntfs::Error::Win32(Win32Error::AccessDenied { .. })) => {
             eprintln!("跳过 MFT 集成测试：当前进程没有管理员权限");
             return;
         }
-        Err(error) => panic!("打开原始卷失败: {error}"),
+        Err(error) => panic!("打开 NTFS 卷失败: {error}"),
     };
-
-    let mut ntfs = NtfsVolume::open(raw).expect("打开 NTFS 卷失败");
 
     let volume_info = ntfs.volume_info().expect("读取卷信息失败");
     assert!(volume_info.major_version >= 3);
