@@ -3,14 +3,15 @@ use std::collections::HashSet;
 use ntfs_core::{
     apply_fixup, Attribute, AttributeData, AttributeList, BootSector, FileName, FileReference,
     IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, ReparsePoint, Runlist,
-    StandardInformation, UsnRecordIter, ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA,
-    ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT,
-    ATTRIBUTE_REPARSE_POINT, ATTRIBUTE_STANDARD_INFORMATION, BOOT_SECTOR_SIZE,
+    StandardInformation, UsnRecordIter, VolumeInformation, ATTRIBUTE_ATTRIBUTE_LIST,
+    ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT,
+    ATTRIBUTE_REPARSE_POINT, ATTRIBUTE_STANDARD_INFORMATION, ATTRIBUTE_VOLUME_INFORMATION,
+    ATTRIBUTE_VOLUME_NAME, BOOT_SECTOR_SIZE,
 };
 use ntfs_win32::{NtfsVolumeData, RawVolume, UsnCursor, UsnReadOptions};
 
 use crate::error::{Error, Result};
-use crate::file::{DataStreamInfo, FileInfo, FileNameInfo, ReparsePointInfo};
+use crate::file::{DataStreamInfo, FileInfo, FileNameInfo, ReparsePointInfo, VolumeInfo};
 use crate::usn::{UsnBatch, UsnEvent};
 
 /// 防御异常索引头导致巨量分配。
@@ -170,6 +171,40 @@ impl<R: ReadAt> NtfsVolume<R> {
 
     pub fn record_size(&self) -> usize {
         self.record_size
+    }
+
+    /// 读取 `$Volume` 记录中的卷标和 NTFS 版本。
+    pub fn volume_info(&mut self) -> Result<VolumeInfo> {
+        let record_bytes = self.read_mft_record(3)?;
+        let record = MftRecord::parse(&record_bytes)?;
+
+        let label = self
+            .resolve_attributes(&record, 3, ATTRIBUTE_VOLUME_NAME, &[EMPTY_NAME])?
+            .into_iter()
+            .find_map(|attribute| attribute.resident)
+            .map(|value| decode_utf16(&value))
+            .unwrap_or_default();
+
+        let value = self
+            .resolve_attributes(
+                &record,
+                3,
+                ATTRIBUTE_VOLUME_INFORMATION,
+                &[EMPTY_NAME],
+            )?
+            .into_iter()
+            .find_map(|attribute| attribute.resident)
+            .ok_or(Error::AttributeNotFound {
+                name: "$VOLUME_INFORMATION",
+            })?;
+        let information = VolumeInformation::parse(&value)?;
+
+        Ok(VolumeInfo {
+            label,
+            major_version: information.major_version,
+            minor_version: information.minor_version,
+            flags: information.flags,
+        })
     }
 
     /// 按记录号读取一条 MFT 记录，返回已经应用 fixup 的原始字节。
@@ -1580,6 +1615,17 @@ fn attribute_lowest_vcn(attribute: &Attribute<'_>) -> u64 {
 
 fn name_matches(name: &[u8], candidates: &[&[u8]]) -> bool {
     candidates.contains(&name)
+}
+
+fn decode_utf16(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+
+    String::from_utf16_lossy(&units)
 }
 
 fn check_data_flags(flags: u16) -> Result<()> {

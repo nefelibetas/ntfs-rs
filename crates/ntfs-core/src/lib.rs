@@ -25,12 +25,13 @@ mod reparse;
 mod runlist;
 mod usn;
 mod util;
+mod volume;
 
 pub use attribute::{
     Attribute, AttributeData, AttributeHeader, AttributeIter, ATTRIBUTE_ATTRIBUTE_LIST,
     ATTRIBUTE_BITMAP, ATTRIBUTE_DATA, ATTRIBUTE_END, ATTRIBUTE_FILE_NAME,
     ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT, ATTRIBUTE_REPARSE_POINT,
-    ATTRIBUTE_STANDARD_INFORMATION, ATTRIBUTE_VOLUME_INFORMATION,
+    ATTRIBUTE_STANDARD_INFORMATION, ATTRIBUTE_VOLUME_INFORMATION, ATTRIBUTE_VOLUME_NAME,
 };
 pub use attribute_list::{
     AttributeList, AttributeListEntry, AttributeListIter, ATTRIBUTE_LIST_HEADER_SIZE,
@@ -49,3 +50,7 @@ pub use reparse::{
 };
 pub use runlist::{DataRun, Runlist};
 pub use usn::{reason as usn_reason, FileId, UsnRecord, UsnRecordIter};
+pub use volume::{
+    VolumeInformation, VOLUME_IS_DIRTY, VOLUME_MOUNTED_ON_NT4, VOLUME_RESIZE_LOG_FILE,
+    VOLUME_UPGRADE_ON_MOUNT,
+};

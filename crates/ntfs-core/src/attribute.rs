@@ -6,6 +6,7 @@ use crate::util::{i64_at, slice, u16_at, u32_at, u64_at, u8_at, utf16_lossy};
 pub const ATTRIBUTE_STANDARD_INFORMATION: u32 = 0x10;
 pub const ATTRIBUTE_ATTRIBUTE_LIST: u32 = 0x20;
 pub const ATTRIBUTE_FILE_NAME: u32 = 0x30;
+pub const ATTRIBUTE_VOLUME_NAME: u32 = 0x60;
 pub const ATTRIBUTE_VOLUME_INFORMATION: u32 = 0x70;
 pub const ATTRIBUTE_DATA: u32 = 0x80;
 pub const ATTRIBUTE_INDEX_ROOT: u32 = 0x90;

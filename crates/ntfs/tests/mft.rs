@@ -36,6 +36,10 @@ fn opens_system_volume_and_reads_mft() {
 
     let mut ntfs = NtfsVolume::open(raw).expect("打开 NTFS 卷失败");
 
+    let volume_info = ntfs.volume_info().expect("读取卷信息失败");
+    assert!(volume_info.major_version >= 3);
+    assert!(volume_info.minor_version >= 1);
+
     assert!(ntfs.boot().bytes_per_file_record >= 512);
     assert!(!ntfs.mft_runs().runs().is_empty(), "$MFT 运行列表不应为空");
 

@@ -1,5 +1,20 @@
 use ntfs_core::{FileReference, Namespace, ReparseTarget, StandardInformation};
 
+/// `$Volume` 元数据。
+#[derive(Clone, Debug)]
+pub struct VolumeInfo {
+    pub label: String,
+    pub major_version: u8,
+    pub minor_version: u8,
+    pub flags: u16,
+}
+
+impl VolumeInfo {
+    pub fn is_dirty(&self) -> bool {
+        self.flags & ntfs_core::VOLUME_IS_DIRTY != 0
+    }
+}
+
 /// 文件的重解析点信息。
 #[derive(Clone, Debug)]
 pub struct ReparsePointInfo {
