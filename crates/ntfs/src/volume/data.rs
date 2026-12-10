@@ -1,4 +1,4 @@
-use ntfs_core::{MftRecord, Runlist, ATTRIBUTE_DATA};
+use ntfs_core::{FileReference, MftRecord, Runlist, ATTRIBUTE_DATA};
 
 use crate::error::{Error, Result};
 
@@ -11,27 +11,45 @@ impl<R: ReadAt> NtfsVolume<R> {
     /// 句柄持有本次解析出的运行列表，不是缓存：卷后续变化不会自动反映，
     /// 需要最新状态时重新打开。
     pub fn open_data_stream(&mut self, entry: &DirEntry) -> Result<DataStream> {
-        self.open_data_stream_bytes(entry, EMPTY_NAME)
+        self.open_data_stream_at(entry.file_reference)
+    }
+
+    /// 按文件引用解析无名 `$DATA` 流。
+    pub fn open_data_stream_at(&mut self, reference: FileReference) -> Result<DataStream> {
+        self.open_data_stream_bytes(reference, EMPTY_NAME)
     }
 
     /// 解析指定命名 `$DATA` 流并返回可重复读取的句柄。
     pub fn open_named_data_stream(&mut self, entry: &DirEntry, name: &str) -> Result<DataStream> {
+        self.open_named_data_stream_at(entry.file_reference, name)
+    }
+
+    /// 按文件引用解析指定命名 `$DATA` 流。
+    pub fn open_named_data_stream_at(
+        &mut self,
+        reference: FileReference,
+        name: &str,
+    ) -> Result<DataStream> {
         let encoded: Vec<u8> = name
             .encode_utf16()
             .flat_map(|unit| unit.to_le_bytes())
             .collect();
 
-        self.open_data_stream_bytes(entry, &encoded)
+        self.open_data_stream_bytes(reference, &encoded)
     }
 
-    fn open_data_stream_bytes(&mut self, entry: &DirEntry, name: &[u8]) -> Result<DataStream> {
-        let record_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+    fn open_data_stream_bytes(
+        &mut self,
+        reference: FileReference,
+        name: &[u8],
+    ) -> Result<DataStream> {
+        let record_bytes = self.read_mft_record(reference.record_number)?;
         let record = MftRecord::parse(&record_bytes)?;
-        self.validate_reference(&record, entry)?;
+        self.validate_reference(&record, reference)?;
 
         let stream = self.resolve_stream(
             &record,
-            entry.file_reference.record_number,
+            reference.record_number,
             ATTRIBUTE_DATA,
             &[name],
         )?;
@@ -40,8 +58,20 @@ impl<R: ReadAt> NtfsVolume<R> {
     }
 
     /// 解析一次流并读取全部内容。
-    pub(super) fn read_entry_stream_all(&mut self, entry: &DirEntry, name: &[u8]) -> Result<Vec<u8>> {
-        let stream = self.open_data_stream_bytes(entry, name)?;
+    pub(super) fn read_entry_stream_all(
+        &mut self,
+        entry: &DirEntry,
+        name: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.read_entry_stream_all_at(entry.file_reference, name)
+    }
+
+    fn read_entry_stream_all_at(
+        &mut self,
+        reference: FileReference,
+        name: &[u8],
+    ) -> Result<Vec<u8>> {
+        let stream = self.open_data_stream_bytes(reference, name)?;
         let size = usize::try_from(stream.size()).map_err(|_| Error::Unsupported {
             feature: "文件大小超出地址空间",
         })?;
@@ -109,7 +139,7 @@ impl<R: ReadAt> NtfsVolume<R> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize> {
-        let stream = self.open_data_stream_bytes(entry, name)?;
+        let stream = self.open_data_stream_bytes(entry.file_reference, name)?;
         stream.read(self, offset, buf)
     }
 
