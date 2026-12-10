@@ -10,7 +10,7 @@
 //! `FindFirstVolumeW` 不会返回网络盘，所以不能只用它。
 
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -25,6 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use crate::error::{Error, Result};
 use crate::raw::RawVolume;
+use crate::wide::to_wide;
 
 /// 卷 GUID 路径的最大长度足够覆盖 `\\?\Volume{GUID}\`。
 const VOLUME_PATH_CAPACITY: usize = 260;
@@ -234,17 +235,17 @@ impl Volume {
 
     /// 生成 `CreateFileW` 使用的设备路径。
     fn raw_device_path(&self) -> Result<OsString> {
-        // 有盘符时使用 \\.\C: 形式。
-        if let Some(letter) = self.drive_letter() {
-            return Ok(OsString::from(format!(r"\\.\{}:", letter)));
-        }
-
-        // 网络盘不能通过原始卷句柄访问。
+        // 网络盘不能通过原始卷句柄访问，即使它有盘符。
         if self.drive_type == DriveType::Remote {
             return Err(Error::Unsupported {
                 operation: "Volume::open_raw",
                 code: ERROR_NOT_SUPPORTED,
             });
+        }
+
+        // 有盘符时使用 \\.\C: 形式。
+        if let Some(letter) = self.drive_letter() {
+            return Ok(OsString::from(format!(r"\\.\{}:", letter)));
         }
 
         let name = self.volume_name.as_ref().ok_or(Error::Api {
@@ -502,6 +503,7 @@ fn drive_letter_of(path: &Path) -> Option<char> {
 ///
 /// 格式为 `字符串\0字符串\0\0`，遇到连续两个 NUL 结束。
 /// `GetLogicalDriveStringsW` 和 `GetVolumePathNamesForVolumeNameW`
+/// 示例：C:\0D:\0\0
 /// 都使用这种格式。
 fn parse_multi_sz(buffer: &[u16]) -> Vec<PathBuf> {
     let mut result = Vec::new();
@@ -524,11 +526,6 @@ fn parse_multi_sz(buffer: &[u16]) -> Vec<PathBuf> {
     }
 
     result
-}
-
-/// 转成 Win32 需要的、以 NUL 结尾的 UTF-16 缓冲区。
-fn to_wide(value: &OsStr) -> Vec<u16> {
-    value.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// 截断到第一个 NUL，得到 Win32 返回的字符串内容。

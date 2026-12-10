@@ -10,6 +10,7 @@ mod ntfs;
 mod raw;
 mod usn;
 mod volumes;
+mod wide;
 
 pub use error::{Error, Result};
 pub use ntfs::NtfsVolumeData;

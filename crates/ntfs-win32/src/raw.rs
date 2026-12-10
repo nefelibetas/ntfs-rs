@@ -1,11 +1,10 @@
 use std::ffi::{c_void, OsStr};
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GENERIC_READ, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
+        ERROR_MORE_DATA, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
         CreateFileW, ReadFile, SetFilePointerEx, FILE_BEGIN, FILE_SHARE_DELETE,
@@ -22,7 +21,8 @@ use windows_sys::Win32::{
 use crate::{
     error::{Error, Result},
     ntfs::NtfsVolumeData,
-    usn::{UsnCursor, UsnJournalData, UsnRead},
+    usn::{UsnCursor, UsnJournalData, UsnRead, UsnReadOptions},
+    wide::to_wide,
 };
 
 /// 原始卷句柄的安全封装。
@@ -31,6 +31,8 @@ use crate::{
 /// 所有原始读取和 `DeviceIoControl` 都从这里走，上层不会接触到 HANDLE。
 pub struct RawVolume {
     handle: HANDLE,
+    /// `ntfs_volume_data` 查询到的扇区大小；0 表示尚未查询。
+    bytes_per_sector: u32,
     /// 老系统可能不支持 `READ_USN_JOURNAL_DATA_V1`，首次失败后回退到 V0。
     usn_input_v1: bool,
 }
@@ -63,16 +65,52 @@ impl RawVolume {
 
         Ok(Self {
             handle,
+            bytes_per_sector: 0,
             usn_input_v1: true,
         })
     }
 
     /// 从指定偏移读取恰好 `buf.len()` 字节。
     ///
-    /// 卷句柄的偏移/长度可能要求扇区对齐；MFT 记录本身是记录大小对齐的，
-    /// 所以读取 MFT 时可以直接使用。若以后需要读取任意偏移，应在这里
-    /// 内部做对齐缓冲，而不是把对齐要求抛给上层。
-    pub fn read_exact_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+    /// 如果已经通过 `ntfs_volume_data` 拿到扇区大小，`offset` 可以不是
+    /// 扇区对齐的：实现会从扇区边界读取，再在内存里裁剪到调用方缓冲区。
+    /// 尚未查询几何信息时，调用方仍需保证 `offset` 扇区对齐。
+    ///
+    /// 读取长度不要求对齐；请求范围本身必须在卷内。
+    pub fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+
+        let sector_size = self.bytes_per_sector as u64;
+        if sector_size == 0 || offset.is_multiple_of(sector_size) {
+            return self.read_raw_exact_at(offset, buf);
+        }
+
+        // 卷句柄要求读取偏移按扇区对齐。先读到扇区边界，
+        // 剩余部分从下一个扇区边界开始直接读入调用方缓冲区，
+        // 避免为整段数据再分配一份临时缓冲。
+        let aligned = offset - offset % sector_size;
+        let prefix = (offset - aligned) as usize;
+        let sector_size = sector_size as usize;
+        let head_len = (sector_size - prefix).min(buf.len());
+
+        let mut head = vec![0u8; prefix + head_len];
+        self.read_raw_exact_at(aligned, &mut head)?;
+        buf[..head_len].copy_from_slice(&head[prefix..]);
+
+        if head_len < buf.len() {
+            let next = aligned
+                .checked_add(sector_size as u64)
+                .ok_or(Error::UnexpectedEof { offset })?;
+            self.read_raw_exact_at(next, &mut buf[head_len..])?;
+        }
+
+        Ok(())
+    }
+
+    /// 从指定偏移读取恰好 `buf.len()` 字节；要求偏移按扇区对齐。
+    fn read_raw_exact_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
         while !buf.is_empty() {
             let position = i64::try_from(offset)
                 .map_err(|_| Error::UnexpectedEof { offset })?;
@@ -168,15 +206,22 @@ impl RawVolume {
             || data.NumberSectors <= 0
             || data.TotalClusters <= 0
             || data.FreeClusters < 0
+            || data.FreeClusters > data.TotalClusters
             || data.MftValidDataLength <= 0
+            || !(data.MftValidDataLength as u64)
+                .is_multiple_of(data.BytesPerFileRecordSegment as u64)
             || data.MftStartLcn < 0
-            || data.Mft2StartLcn < 0
             || data.MftStartLcn as u64 >= data.TotalClusters as u64
+            || data.Mft2StartLcn < 0
+            || data.Mft2StartLcn as u64 >= data.TotalClusters as u64
         {
             return Err(Error::InvalidData {
                 operation: "FSCTL_GET_NTFS_VOLUME_DATA",
             });
         }
+
+        // 缓存扇区大小，后续 read_exact_at 遇到非对齐偏移时据此做缓冲。
+        self.bytes_per_sector = data.BytesPerSector;
 
         Ok(NtfsVolumeData {
             // 卷序列号是 64 位标识，允许最高位为 1，因此按位模式转换而不是数值转换。
@@ -208,10 +253,7 @@ impl RawVolume {
             size_of::<USN_JOURNAL_DATA_V2>() as u32,
         ) {
             Ok(returned) => return usn_data_from_v2(&data_v2, returned),
-            Err(Error::Api {
-                code: ERROR_INVALID_PARAMETER,
-                ..
-            }) => {}
+            Err(error) if is_version_unsupported(&error) => {}
             Err(error) => return Err(error),
         }
 
@@ -225,10 +267,7 @@ impl RawVolume {
             size_of::<USN_JOURNAL_DATA_V1>() as u32,
         ) {
             Ok(returned) => return usn_data_from_v1(&data_v1, returned),
-            Err(Error::Api {
-                code: ERROR_INVALID_PARAMETER,
-                ..
-            }) => {}
+            Err(error) if is_version_unsupported(&error) => {}
             Err(error) => return Err(error),
         }
 
@@ -250,11 +289,15 @@ impl RawVolume {
     /// 输出缓冲区的前 8 字节是下一次读取的 USN，后面的字节是原始
     /// `USN_RECORD_*` 记录，由 `ntfs-core` 负责解析。
     ///
+    /// `options` 控制返回哪些变更原因，以及是否只在句柄关闭时返回；
+    /// 需要全部记录时传 `UsnReadOptions::default()`。
+    ///
     /// 缓冲区至少需要 8 字节；如果返回的 `records` 为空且 `next_usn`
     /// 没有前进，调用方应扩大缓冲区后重试。
     pub fn usn_read<'a>(
         &mut self,
         cursor: &UsnCursor,
+        options: UsnReadOptions,
         out: &'a mut [u8],
     ) -> Result<UsnRead<'a>> {
         if out.len() < 8 {
@@ -266,24 +309,23 @@ impl RawVolume {
         }
 
         let returned = if self.usn_input_v1 {
-            match self.usn_read_v1(cursor, out) {
+            match self.usn_read_v1(cursor, options, out) {
                 Ok(returned) => returned,
-                Err(Error::Api {
-                    code: ERROR_INVALID_PARAMETER,
-                    ..
-                }) => {
+                Err(error) if is_version_unsupported(&error) => {
                     // 当前系统不支持 V1 输入结构，后续都使用 V0。
                     self.usn_input_v1 = false;
-                    self.usn_read_v0(cursor, out)?
+                    self.usn_read_v0(cursor, options, out)?
                 }
                 Err(error) => return Err(error),
             }
         } else {
-            self.usn_read_v0(cursor, out)?
+            self.usn_read_v0(cursor, options, out)?
         };
 
         if returned < 8 {
-            return Err(Error::BufferTooSmall { needed: 8 });
+            return Err(Error::InvalidData {
+                operation: "FSCTL_READ_USN_JOURNAL",
+            });
         }
 
         let returned = returned as usize;
@@ -379,11 +421,16 @@ impl RawVolume {
     }
 
     /// 使用 V1 输入结构读取 USN 记录。
-    fn usn_read_v1(&self, cursor: &UsnCursor, out: &mut [u8]) -> Result<u32> {
+    fn usn_read_v1(
+        &self,
+        cursor: &UsnCursor,
+        options: UsnReadOptions,
+        out: &mut [u8],
+    ) -> Result<u32> {
         let input = READ_USN_JOURNAL_DATA_V1 {
             StartUsn: cursor.next_usn,
-            ReasonMask: u32::MAX,
-            ReturnOnlyOnClose: 0,
+            ReasonMask: options.reason_mask,
+            ReturnOnlyOnClose: u32::from(options.return_only_on_close),
             Timeout: 0,
             BytesToWaitFor: 0,
             UsnJournalID: cursor.journal_id,
@@ -402,11 +449,16 @@ impl RawVolume {
     }
 
     /// 使用 V0 输入结构读取 USN 记录，兼容不支持版本范围参数的系统。
-    fn usn_read_v0(&self, cursor: &UsnCursor, out: &mut [u8]) -> Result<u32> {
+    fn usn_read_v0(
+        &self,
+        cursor: &UsnCursor,
+        options: UsnReadOptions,
+        out: &mut [u8],
+    ) -> Result<u32> {
         let input = READ_USN_JOURNAL_DATA_V0 {
             StartUsn: cursor.next_usn,
-            ReasonMask: u32::MAX,
-            ReturnOnlyOnClose: 0,
+            ReasonMask: options.reason_mask,
+            ReturnOnlyOnClose: u32::from(options.return_only_on_close),
             Timeout: 0,
             BytesToWaitFor: 0,
             UsnJournalID: cursor.journal_id,
@@ -430,6 +482,17 @@ impl Drop for RawVolume {
             CloseHandle(self.handle);
         }
     }
+}
+
+/// USN 结构版本不被当前系统接受时，调用方应回退到更旧的版本。
+fn is_version_unsupported(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Api {
+            code: ERROR_INVALID_FUNCTION | ERROR_INVALID_LEVEL | ERROR_INVALID_PARAMETER,
+            ..
+        }
+    )
 }
 
 /// 把 V2 查询结果映射成上层使用的普通结构。
@@ -513,9 +576,4 @@ fn ensure_usn_output(returned: u32) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// 把 Rust 字符串转换成 Win32 需要的、以 NUL 结尾的 UTF-16 缓冲区。
-fn to_wide(value: &OsStr) -> Vec<u16> {
-    value.encode_wide().chain(std::iter::once(0)).collect()
 }

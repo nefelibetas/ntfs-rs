@@ -3,7 +3,7 @@
 //! 原始卷句柄通常需要管理员权限。没有权限时测试会打印跳过原因并返回，
 //! 这样普通 CI 环境不会因为权限问题直接失败；在管理员环境下会真正执行。
 
-use ntfs_win32::{volumes, Error, UsnCursor};
+use ntfs_win32::{volumes, Error, UsnCursor, UsnReadOptions};
 
 fn system_volume() -> ntfs_win32::Volume {
     let system_letter = std::env::var("SystemDrive")
@@ -40,6 +40,25 @@ fn reads_mft_record_zero_and_usn_journal() {
     assert!(geometry.mft_start_lcn > 0);
     assert!(geometry.mft_start_lcn < geometry.total_clusters);
 
+    // 引导扇区 OEM ID 固定为 "NTFS    "，同时用来验证非扇区对齐读取。
+    let mut boot = [0u8; 11];
+    raw.read_exact_at(0, &mut boot)
+        .expect("读取引导扇区失败");
+    assert_eq!(&boot[3..11], b"NTFS    ", "引导扇区 OEM ID 不是 NTFS");
+
+    let mut aligned = vec![0u8; 8 + 2048];
+    raw.read_exact_at(0, &mut aligned)
+        .expect("对齐读取失败");
+
+    let mut unaligned = vec![0u8; 2048];
+    raw.read_exact_at(8, &mut unaligned)
+        .expect("非对齐读取失败");
+    assert_eq!(
+        unaligned.as_slice(),
+        &aligned[8..],
+        "非对齐读取与对齐读取结果不一致"
+    );
+
     // MFT 记录 0 位于 mft_start_lcn 指向的簇，固定以 "FILE" 开头。
     let offset = geometry.mft_start_lcn * geometry.bytes_per_cluster as u64;
     let mut record = vec![0u8; geometry.bytes_per_file_record as usize];
@@ -68,7 +87,7 @@ fn reads_mft_record_zero_and_usn_journal() {
     // 64 KiB 通常足够读取一批记录；如果不够，调用方可以扩大缓冲后重试。
     let mut buffer = vec![0u8; 64 * 1024];
     let read = raw
-        .usn_read(&cursor, &mut buffer)
+        .usn_read(&cursor, UsnReadOptions::default(), &mut buffer)
         .expect("读取 USN 日志失败");
 
     assert!(
