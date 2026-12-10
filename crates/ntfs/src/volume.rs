@@ -174,26 +174,13 @@ impl<R: ReadAt> NtfsVolume<R> {
     ///
     /// 调用方随后可以用 `ntfs_core::MftRecord::parse` 解析。
     pub fn read_mft_record(&mut self, index: u64) -> Result<Vec<u8>> {
-        let record_size = self.record_size;
-        let offset = index
-            .checked_mul(record_size as u64)
-            .ok_or(Error::Overflow {
-                context: "MFT record offset",
-            })?;
-
-        let mut record = vec![0u8; record_size];
-
-        read_stream(
+        read_mft_record_with_runs(
             &mut self.reader,
+            &self.boot,
             &self.mft_runs,
-            self.boot.bytes_per_cluster as u64,
-            offset,
-            &mut record,
-        )?;
-
-        apply_fixup(&mut record, self.boot.bytes_per_sector as usize)?;
-
-        Ok(record)
+            self.record_size,
+            index,
+        )
     }
 
     /// 枚举一个目录记录的索引项。
@@ -809,22 +796,160 @@ fn bootstrap<R: ReadAt>(reader: &mut R, boot: &BootSector) -> Result<(Runlist, u
     apply_fixup(&mut record_bytes, boot.bytes_per_sector as usize)?;
 
     let record = MftRecord::parse(&record_bytes)?;
-    ensure_mft_data_not_segmented(&record)?;
-    let data = find_unnamed_data(&record)?;
-    let mft_runs = data.runlist()?.ok_or(Error::Unsupported {
-        feature: "驻留的 $MFT 数据",
-    })?;
+    let base_attributes = unnamed_data_attributes(&record)?;
+    let mut runs = merge_attribute_runlists(base_attributes)?;
 
-    if mft_runs.runs().first().map(|run| run.vcn) != Some(0) {
+    let mut extents = mft_data_extents(&record)?;
+    extents.retain(|extent| extent.file_reference.record_number != 0);
+    extents.sort_by_key(|extent| extent.lowest_vcn);
+
+    let mut seen = HashSet::new();
+
+    for extent in extents {
+        if !seen.insert((
+            extent.file_reference.record_number,
+            extent.attribute_id,
+            extent.lowest_vcn,
+        )) {
+            continue;
+        }
+
+        let extension_bytes = read_mft_record_with_runs(
+            reader,
+            boot,
+            &runs,
+            record_size,
+            extent.file_reference.record_number,
+        )
+        .map_err(|error| match error {
+            Error::MissingRun { .. } => Error::Unsupported {
+                feature: "分段 $MFT 数据引导（扩展记录不在已知 MFT 范围）",
+            },
+            other => other,
+        })?;
+
+        let extension = MftRecord::parse(&extension_bytes)?;
+
+        if extension.header().sequence_number != extent.file_reference.sequence_number {
+            return Err(Error::StaleReference {
+                record_number: extent.file_reference.record_number,
+            });
+        }
+
+        let mut found = false;
+
+        for attribute in extension.attributes() {
+            let attribute = attribute?;
+
+            if attribute.header().type_code != ATTRIBUTE_DATA
+                || !attribute.is_unnamed()
+                || attribute.header().attribute_id != extent.attribute_id
+                || attribute_lowest_vcn(&attribute) != extent.lowest_vcn
+            {
+                continue;
+            }
+
+            let resolved = ResolvedAttribute::from_attribute(&attribute)?;
+            let extension_runs = resolved.runs.ok_or(Error::Unsupported {
+                feature: "驻留的 $MFT 扩展数据",
+            })?;
+            runs = Runlist::merge(&[runs, extension_runs])?;
+            found = true;
+            break;
+        }
+
+        if !found {
+            return Err(Error::AttributeNotFound {
+                name: "$MFT 扩展 $DATA",
+            });
+        }
+    }
+
+    if runs.runs().first().map(|run| run.vcn) != Some(0) {
         return Err(Error::InconsistentGeometry {
             field: "$MFT data runlist start",
         });
     }
 
-    Ok((mft_runs, record_size))
+    Ok((runs, record_size))
 }
 
-fn ensure_mft_data_not_segmented(record: &MftRecord<'_>) -> Result<()> {
+fn read_mft_record_with_runs<R: ReadAt>(
+    reader: &mut R,
+    boot: &BootSector,
+    runs: &Runlist,
+    record_size: usize,
+    index: u64,
+) -> Result<Vec<u8>> {
+    let offset = index
+        .checked_mul(record_size as u64)
+        .ok_or(Error::Overflow {
+            context: "MFT record offset",
+        })?;
+
+    let mut record = vec![0u8; record_size];
+    read_stream(
+        reader,
+        runs,
+        boot.bytes_per_cluster as u64,
+        offset,
+        &mut record,
+    )?;
+    apply_fixup(&mut record, boot.bytes_per_sector as usize)?;
+
+    Ok(record)
+}
+
+fn unnamed_data_attributes(record: &MftRecord<'_>) -> Result<Vec<ResolvedAttribute>> {
+    let mut attributes = Vec::new();
+
+    for attribute in record.attributes() {
+        let attribute = attribute?;
+
+        if attribute.header().type_code == ATTRIBUTE_DATA && attribute.is_unnamed() {
+            attributes.push(ResolvedAttribute::from_attribute(&attribute)?);
+        }
+    }
+
+    Ok(attributes)
+}
+
+fn merge_attribute_runlists(mut attributes: Vec<ResolvedAttribute>) -> Result<Runlist> {
+    if attributes.is_empty() {
+        return Err(Error::AttributeNotFound {
+            name: "$MFT::$DATA",
+        });
+    }
+
+    attributes.sort_by_key(|attribute| attribute.lowest_vcn);
+
+    if attributes[0].lowest_vcn != 0 {
+        return Err(Error::Unsupported {
+            feature: "分段 $MFT 数据引导（首段 VCN 非 0）",
+        });
+    }
+
+    let mut extents = Vec::with_capacity(attributes.len());
+
+    for attribute in attributes {
+        let runs = attribute.runs.ok_or(Error::Unsupported {
+            feature: "驻留的 $MFT 数据",
+        })?;
+        extents.push(runs);
+    }
+
+    Ok(Runlist::merge(&extents)?)
+}
+
+struct MftDataExtent {
+    lowest_vcn: u64,
+    file_reference: FileReference,
+    attribute_id: u16,
+}
+
+fn mft_data_extents(record: &MftRecord<'_>) -> Result<Vec<MftDataExtent>> {
+    let mut extents = Vec::new();
+
     for attribute in record.attributes() {
         let attribute = attribute?;
 
@@ -840,18 +965,17 @@ fn ensure_mft_data_not_segmented(record: &MftRecord<'_>) -> Result<()> {
         for entry in list.entries() {
             let entry = entry?;
 
-            if entry.type_code == ATTRIBUTE_DATA
-                && entry.is_unnamed()
-                && (entry.file_reference.record_number != 0 || entry.lowest_vcn != 0)
-            {
-                return Err(Error::Unsupported {
-                    feature: "分段 $MFT 数据引导",
+            if entry.type_code == ATTRIBUTE_DATA && entry.is_unnamed() {
+                extents.push(MftDataExtent {
+                    lowest_vcn: entry.lowest_vcn,
+                    file_reference: entry.file_reference,
+                    attribute_id: entry.attribute_id,
                 });
             }
         }
     }
 
-    Ok(())
+    Ok(extents)
 }
 
 fn validate_geometry(geometry: &NtfsVolumeData, boot: &BootSector) -> Result<()> {
@@ -887,20 +1011,6 @@ fn validate_geometry(geometry: &NtfsVolumeData, boot: &BootSector) -> Result<()>
     }
 
     Ok(())
-}
-
-fn find_unnamed_data<'a>(record: &MftRecord<'a>) -> Result<Attribute<'a>> {
-    for attribute in record.attributes() {
-        let attribute = attribute?;
-
-        if attribute.header().type_code == ATTRIBUTE_DATA && attribute.is_unnamed() {
-            return Ok(attribute);
-        }
-    }
-
-    Err(Error::AttributeNotFound {
-        name: "$MFT::$DATA",
-    })
 }
 
 struct ResolvedAttribute {
