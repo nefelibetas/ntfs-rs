@@ -3,3 +3,7 @@ name = "ntfs"
 version.workspace = true
 edition.workspace = true
 publish = false
+
+[dependencies]
+ntfs-core = { path = "../ntfs-core" }
+ntfs-win32 = { path = "../ntfs-win32" }

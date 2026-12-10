@@ -5,6 +5,10 @@ version = 4
 [[package]]
 name = "ntfs"
 version = "0.1.0"
+dependencies = [
+ "ntfs-core",
+ "ntfs-win32",
+]
 
 [[package]]
 name = "ntfs-core"

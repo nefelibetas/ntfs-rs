@@ -72,44 +72,65 @@ impl RawVolume {
 
     /// 从指定偏移读取恰好 `buf.len()` 字节。
     ///
-    /// 如果已经通过 `ntfs_volume_data` 拿到扇区大小，`offset` 可以不是
-    /// 扇区对齐的：实现会从扇区边界读取，再在内存里裁剪到调用方缓冲区。
-    /// 尚未查询几何信息时，调用方仍需保证 `offset` 扇区对齐。
-    ///
-    /// 读取长度不要求对齐；请求范围本身必须在卷内。
+    /// 如果已经通过 `ntfs_volume_data` 拿到扇区大小，`offset` 和长度都可以
+    /// 任意：实现会按扇区窗口读取，再裁剪/拼接调用方缓冲区。
+    /// 尚未查询几何信息时，调用方必须保证偏移和长度满足卷句柄的对齐要求。
     pub fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
 
-        let sector_size = self.bytes_per_sector as u64;
-        if sector_size == 0 || offset.is_multiple_of(sector_size) {
+        let sector = self.bytes_per_sector as u64;
+        if sector == 0 {
             return self.read_raw_exact_at(offset, buf);
         }
 
-        // 卷句柄要求读取偏移按扇区对齐。先读到扇区边界，
-        // 剩余部分从下一个扇区边界开始直接读入调用方缓冲区，
-        // 避免为整段数据再分配一份临时缓冲。
-        let aligned = offset - offset % sector_size;
-        let prefix = (offset - aligned) as usize;
-        let sector_size = sector_size as usize;
-        let head_len = (sector_size - prefix).min(buf.len());
+        let sector_size = sector as usize;
+        // 单次 ReadFile 的长度仍受 u32 限制，取不超过 u32::MAX 的扇区整数倍。
+        let max_direct = (u32::MAX as usize) / sector_size * sector_size;
+        let mut written = 0usize;
 
-        let mut head = vec![0u8; prefix + head_len];
-        self.read_raw_exact_at(aligned, &mut head)?;
-        buf[..head_len].copy_from_slice(&head[prefix..]);
-
-        if head_len < buf.len() {
-            let next = aligned
-                .checked_add(sector_size as u64)
+        while written < buf.len() {
+            let current = offset
+                .checked_add(written as u64)
                 .ok_or(Error::UnexpectedEof { offset })?;
-            self.read_raw_exact_at(next, &mut buf[head_len..])?;
+            let in_sector = (current % sector) as usize;
+
+            if in_sector != 0 {
+                let aligned = current - in_sector as u64;
+                let mut head = vec![0u8; sector_size];
+                self.read_raw_exact_at(aligned, &mut head)?;
+
+                let head_len = (sector_size - in_sector).min(buf.len() - written);
+                buf[written..written + head_len]
+                    .copy_from_slice(&head[in_sector..in_sector + head_len]);
+                written += head_len;
+                continue;
+            }
+
+            let remaining = buf.len() - written;
+            let direct_len = (remaining / sector_size * sector_size).min(max_direct);
+
+            if direct_len > 0 {
+                self.read_raw_exact_at(current, &mut buf[written..written + direct_len])?;
+                written += direct_len;
+                continue;
+            }
+
+            // 尾巴不足一个扇区，读一个完整扇区后裁剪。
+            let mut tail = vec![0u8; sector_size];
+            self.read_raw_exact_at(current, &mut tail)?;
+            let tail_len = remaining.min(sector_size);
+            buf[written..written + tail_len].copy_from_slice(&tail[..tail_len]);
+            written += tail_len;
         }
 
         Ok(())
     }
 
-    /// 从指定偏移读取恰好 `buf.len()` 字节；要求偏移按扇区对齐。
+    /// 从指定偏移读取恰好 `buf.len()` 字节。
+    ///
+    /// 调用方必须保证偏移和长度满足卷句柄的对齐要求；这个函数不做二次对齐。
     fn read_raw_exact_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
         while !buf.is_empty() {
             let position = i64::try_from(offset)

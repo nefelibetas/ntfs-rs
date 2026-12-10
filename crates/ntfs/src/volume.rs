@@ -1,0 +1,1042 @@
+use std::collections::HashSet;
+
+use ntfs_core::{
+    apply_fixup, Attribute, AttributeData, AttributeList, BootSector, FileReference,
+    IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, Runlist,
+    ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA, ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT,
+    BOOT_SECTOR_SIZE,
+};
+use ntfs_win32::{NtfsVolumeData, RawVolume};
+
+use crate::error::{Error, Result};
+
+/// 防御异常索引头导致巨量分配。
+const MAX_INDEX_BLOCK_SIZE: usize = 16 * 1024 * 1024;
+
+const EMPTY_NAME: &[u8] = &[];
+
+/// `$I30` 的 UTF-16LE 字节。
+const I30_NAME: &[u8] = &[0x24, 0x00, 0x49, 0x00, 0x33, 0x00, 0x30, 0x00];
+
+/// 目录索引中的一条记录。
+#[derive(Clone, Debug)]
+pub struct DirEntry {
+    pub file_reference: FileReference,
+    pub name: String,
+    pub namespace: Namespace,
+    pub file_attributes: u32,
+}
+
+impl DirEntry {
+    pub fn is_directory(&self) -> bool {
+        // `$FILE_NAME` 的目录位是 0x10000000（MFT 记录标志的副本）；
+        // 同时兼容标准 FILE_ATTRIBUTE_DIRECTORY 0x10。
+        self.file_attributes & (0x0000_0010 | 0x1000_0000) != 0
+    }
+}
+
+/// 按偏移读取字节的抽象。
+///
+/// `RawVolume` 是生产实现；内存镜像测试可以实现这个 trait，复用完整解析流程。
+pub trait ReadAt {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()>;
+}
+
+impl ReadAt for RawVolume {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        ntfs_win32::RawVolume::read_exact_at(self, offset, buf).map_err(Error::from)
+    }
+}
+
+/// 一个已打开、可读取 MFT 的 NTFS 卷。
+///
+/// 打开流程：
+/// 1. 通过 `FSCTL_GET_NTFS_VOLUME_DATA` 取几何信息；
+/// 2. 读引导扇区，解析 MFT 起点和记录大小；
+/// 3. 读 MFT 记录 0，解析 `$MFT` 的无名 `$DATA` 运行列表；
+/// 4. 后续按记录号读取 MFT。
+pub struct NtfsVolume<R = RawVolume> {
+    reader: R,
+    boot: BootSector,
+    mft_runs: Runlist,
+    record_size: usize,
+    /// 懒加载的 `$UpCase` 表，65536 个 UTF-16 大写映射。
+    upcase: Option<Vec<u16>>,
+}
+
+impl NtfsVolume<RawVolume> {
+    /// 打开卷并完成 MFT 引导。
+    pub fn open(mut raw: RawVolume) -> Result<Self> {
+        let geometry = raw.ntfs_volume_data()?;
+
+        let mut boot_bytes = [0u8; BOOT_SECTOR_SIZE];
+        raw.read_exact_at(0, &mut boot_bytes)?;
+        let boot = BootSector::parse(&boot_bytes)?;
+
+        validate_geometry(&geometry, &boot)?;
+
+        let (mft_runs, record_size) = bootstrap(&mut raw, &boot)?;
+
+        Ok(Self {
+            reader: raw,
+            boot,
+            mft_runs,
+            record_size,
+            upcase: None,
+        })
+    }
+}
+
+impl<R: ReadAt> NtfsVolume<R> {
+    /// 使用调用方提供的引导扇区和读取器打开卷。
+    ///
+    /// 这个入口不做 `FSCTL_GET_NTFS_VOLUME_DATA` 交叉校验，适合内存镜像测试
+    /// 或已经通过其他方式拿到几何信息的调用方。
+    pub fn open_with_boot(mut reader: R, boot: BootSector) -> Result<Self> {
+        let (mft_runs, record_size) = bootstrap(&mut reader, &boot)?;
+
+        Ok(Self {
+            reader,
+            boot,
+            mft_runs,
+            record_size,
+            upcase: None,
+        })
+    }
+
+    pub fn boot(&self) -> &BootSector {
+        &self.boot
+    }
+
+    pub fn mft_runs(&self) -> &Runlist {
+        &self.mft_runs
+    }
+
+    pub fn record_size(&self) -> usize {
+        self.record_size
+    }
+
+    /// 按记录号读取一条 MFT 记录，返回已经应用 fixup 的原始字节。
+    ///
+    /// 调用方随后可以用 `ntfs_core::MftRecord::parse` 解析。
+    pub fn read_mft_record(&mut self, index: u64) -> Result<Vec<u8>> {
+        let record_size = self.record_size;
+        let offset = index
+            .checked_mul(record_size as u64)
+            .ok_or(Error::Overflow {
+                context: "MFT record offset",
+            })?;
+
+        let mut record = vec![0u8; record_size];
+
+        read_stream(
+            &mut self.reader,
+            &self.mft_runs,
+            self.boot.bytes_per_cluster as u64,
+            offset,
+            &mut record,
+        )?;
+
+        apply_fixup(&mut record, self.boot.bytes_per_sector as usize)?;
+
+        Ok(record)
+    }
+
+    /// 枚举一个目录记录的索引项。
+    ///
+    /// 目录索引可能由驻留的 `$INDEX_ROOT` 和非驻留的 `$INDEX_ALLOCATION`
+    /// 共同组成；这里会遍历所有可达的 INDX 块，并合并属性列表里的扩展记录。
+    pub fn list_directory(&mut self, index: u64) -> Result<Vec<DirEntry>> {
+        let record_bytes = self.read_mft_record(index)?;
+        let record = MftRecord::parse(&record_bytes)?;
+
+        if !record.header().is_directory() {
+            return Err(Error::Unsupported {
+                feature: "在非目录记录上枚举索引",
+            });
+        }
+
+        let root_attributes = self.resolve_attributes(
+            &record,
+            index,
+            ATTRIBUTE_INDEX_ROOT,
+            &[I30_NAME, EMPTY_NAME],
+        )?;
+
+        let root_value = root_attributes
+            .iter()
+            .find_map(|attribute| attribute.resident.as_deref())
+            .ok_or(Error::Unsupported {
+                feature: "非驻留 INDEX_ROOT",
+            })?;
+
+        let index_root = IndexRoot::parse(root_value)?;
+
+        let allocation_attributes = self.resolve_attributes(
+            &record,
+            index,
+            ATTRIBUTE_INDEX_ALLOCATION,
+            &[I30_NAME, EMPTY_NAME],
+        )?;
+
+        let index_allocation = if allocation_attributes.is_empty() {
+            None
+        } else {
+            match merge_non_resident(allocation_attributes)? {
+                ResolvedStream::NonResident { runs, .. } => Some(runs),
+                ResolvedStream::Resident { .. } => {
+                    return Err(Error::Unsupported {
+                        feature: "驻留 INDEX_ALLOCATION",
+                    });
+                }
+            }
+        };
+
+        let bytes_per_cluster = self.boot.bytes_per_cluster as u64;
+        let bytes_per_sector = self.boot.bytes_per_sector as usize;
+        let block_size = index_root.index_block_size as usize;
+
+        let mut entries = Vec::new();
+        let mut pending = Vec::new();
+        collect_index_entries(index_root.entries(), &mut entries, &mut pending)?;
+
+        let mut visited = HashSet::new();
+
+        while let Some(vcn) = pending.pop() {
+            if !visited.insert(vcn) {
+                continue;
+            }
+
+            if block_size == 0 || block_size > MAX_INDEX_BLOCK_SIZE {
+                return Err(Error::Unsupported {
+                    feature: "异常 INDEX 块大小",
+                });
+            }
+
+            let runs = index_allocation.as_ref().ok_or(Error::AttributeNotFound {
+                name: "$I30 INDEX_ALLOCATION",
+            })?;
+
+            let offset = vcn
+                .checked_mul(bytes_per_cluster)
+                .ok_or(Error::Overflow {
+                    context: "INDEX block offset",
+                })?;
+
+            let mut block = vec![0u8; block_size];
+            read_stream(&mut self.reader, runs, bytes_per_cluster, offset, &mut block)?;
+            apply_fixup(&mut block, bytes_per_sector)?;
+
+            let indx = IndxBlock::parse(&block)?;
+            collect_index_entries(indx.entries(), &mut entries, &mut pending)?;
+        }
+
+        Ok(entries)
+    }
+
+    /// 从卷根目录解析相对路径。
+    ///
+    /// 分隔符支持 `\` 和 `/`，不包含盘符。名称比较优先走 ASCII 快速路径，
+    /// 遇到非 ASCII 字符时加载 `$UpCase` 表做大小写不敏感比较。
+    pub fn lookup(&mut self, path: &str) -> Result<DirEntry> {
+        let components: Vec<&str> = path
+            .split(['\\', '/'])
+            .filter(|component| !component.is_empty())
+            .collect();
+
+        if components.is_empty() {
+            return Err(Error::InvalidPath {
+                path: path.to_string(),
+            });
+        }
+
+        let mut current = 5u64;
+
+        for (index, component) in components.iter().enumerate() {
+            let entries = self.list_directory(current)?;
+            let mut found = None;
+
+            for entry in entries {
+                if self.names_equal(&entry.name, component)? {
+                    found = Some(entry);
+                    break;
+                }
+            }
+
+            let entry = found.ok_or_else(|| Error::PathNotFound {
+                path: path.to_string(),
+            })?;
+
+            if index + 1 == components.len() {
+                return Ok(entry);
+            }
+
+            if !entry.is_directory() {
+                return Err(Error::NotDirectory {
+                    path: path.to_string(),
+                });
+            }
+
+            let child_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+            let child = MftRecord::parse(&child_bytes)?;
+
+            if child.header().sequence_number != entry.file_reference.sequence_number {
+                return Err(Error::StaleReference {
+                    record_number: entry.file_reference.record_number,
+                });
+            }
+
+            current = entry.file_reference.record_number;
+        }
+
+        Err(Error::InvalidPath {
+            path: path.to_string(),
+        })
+    }
+
+    /// 读取整个文件的无名 `$DATA` 流。
+    pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
+        let entry = self.lookup(path)?;
+        let size = self.entry_size(&entry)?;
+        let size = usize::try_from(size).map_err(|_| Error::Unsupported {
+            feature: "文件大小超出地址空间",
+        })?;
+
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| Error::Unsupported {
+                feature: "文件过大，无法一次性读入",
+            })?;
+        data.resize(size, 0);
+
+        let read = self.read_entry_data(&entry, 0, &mut data)?;
+        data.truncate(read);
+
+        Ok(data)
+    }
+
+    /// 读取文件无名 `$DATA` 流的一段，返回实际读取的字节数。
+    pub fn read_file_range(
+        &mut self,
+        entry: &DirEntry,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        self.read_entry_data(entry, offset, buf)
+    }
+
+    fn entry_size(&mut self, entry: &DirEntry) -> Result<u64> {
+        let record_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+        let record = MftRecord::parse(&record_bytes)?;
+        self.validate_reference(&record, entry)?;
+
+        match self.resolve_stream(
+            &record,
+            entry.file_reference.record_number,
+            ATTRIBUTE_DATA,
+            &[EMPTY_NAME],
+        )? {
+            ResolvedStream::Resident { value, .. } => Ok(value.len() as u64),
+            ResolvedStream::NonResident { data_size, .. } => Ok(data_size),
+        }
+    }
+
+    fn resolve_attributes(
+        &mut self,
+        record: &MftRecord<'_>,
+        record_number: u64,
+        type_code: u32,
+        names: &[&[u8]],
+    ) -> Result<Vec<ResolvedAttribute>> {
+        let mut resolved = Vec::new();
+
+        for attribute in record.attributes() {
+            let attribute = attribute?;
+
+            if attribute.header().type_code == type_code
+                && name_matches(attribute.name_bytes(), names)
+            {
+                resolved.push(ResolvedAttribute::from_attribute(&attribute)?);
+            }
+        }
+
+        let mut list_value = None;
+
+        for attribute in record.attributes() {
+            let attribute = attribute?;
+
+            if attribute.header().type_code == ATTRIBUTE_ATTRIBUTE_LIST {
+                list_value = Some(attribute.resident_value().ok_or(Error::Unsupported {
+                    feature: "非驻留 ATTRIBUTE_LIST",
+                })?);
+                break;
+            }
+        }
+
+        let Some(value) = list_value else {
+            return Ok(resolved);
+        };
+
+        let list = AttributeList::parse(value)?;
+        let mut seen = HashSet::new();
+
+        for entry in list.entries() {
+            let entry = entry?;
+
+            if entry.type_code != type_code || !name_matches(entry.name, names) {
+                continue;
+            }
+
+            if entry.file_reference.record_number == record_number {
+                continue;
+            }
+
+            if !seen.insert((
+                entry.file_reference.record_number,
+                entry.attribute_id,
+                entry.lowest_vcn,
+            )) {
+                continue;
+            }
+
+            let extension_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+            let extension = MftRecord::parse(&extension_bytes)?;
+
+            if extension.header().sequence_number != entry.file_reference.sequence_number {
+                return Err(Error::StaleReference {
+                    record_number: entry.file_reference.record_number,
+                });
+            }
+
+            let mut found = false;
+
+            for attribute in extension.attributes() {
+                let attribute = attribute?;
+
+                if attribute.header().type_code == entry.type_code
+                    && attribute.header().attribute_id == entry.attribute_id
+                    && name_matches(attribute.name_bytes(), names)
+                    && attribute_lowest_vcn(&attribute) == entry.lowest_vcn
+                {
+                    resolved.push(ResolvedAttribute::from_attribute(&attribute)?);
+                    found = true;
+                    break;
+                }
+            }
+
+            if !found {
+                return Err(Error::AttributeNotFound {
+                    name: "ATTRIBUTE_LIST 指向的属性",
+                });
+            }
+        }
+
+        Ok(resolved)
+    }
+
+    fn resolve_stream(
+        &mut self,
+        record: &MftRecord<'_>,
+        record_number: u64,
+        type_code: u32,
+        names: &[&[u8]],
+    ) -> Result<ResolvedStream> {
+        let attributes = self.resolve_attributes(record, record_number, type_code, names)?;
+
+        if attributes.is_empty() {
+            return Err(Error::AttributeNotFound { name: "属性流" });
+        }
+
+        if attributes
+            .iter()
+            .any(|attribute| attribute.resident.is_some())
+        {
+            if attributes.len() != 1 {
+                return Err(Error::InconsistentGeometry {
+                    field: "resident attribute extents",
+                });
+            }
+
+            let attribute = attributes
+                .into_iter()
+                .next()
+                .ok_or(Error::InconsistentGeometry {
+                    field: "resident attribute",
+                })?;
+            let value = attribute.resident.ok_or(Error::InconsistentGeometry {
+                field: "resident attribute value",
+            })?;
+
+            return Ok(ResolvedStream::Resident {
+                value,
+                flags: attribute.flags,
+            });
+        }
+
+        merge_non_resident(attributes)
+    }
+
+    fn names_equal(&mut self, left: &str, right: &str) -> Result<bool> {
+        if left.eq_ignore_ascii_case(right) {
+            return Ok(true);
+        }
+
+        if left.is_ascii() && right.is_ascii() {
+            return Ok(false);
+        }
+
+        self.ensure_upcase()?;
+
+        let table = self.upcase.as_deref().ok_or(Error::InconsistentGeometry {
+            field: "$UpCase table",
+        })?;
+
+        Ok(upcase_eq(table, left, right))
+    }
+
+    fn ensure_upcase(&mut self) -> Result<()> {
+        if self.upcase.is_none() {
+            self.upcase = Some(self.load_upcase()?);
+        }
+
+        Ok(())
+    }
+
+    fn load_upcase(&mut self) -> Result<Vec<u16>> {
+        let entry = self.record_entry(10)?;
+        let size = self.entry_size(&entry)?;
+        let size = usize::try_from(size).map_err(|_| Error::Unsupported {
+            feature: "$UpCase 表大小",
+        })?;
+
+        if size != 128 * 1024 {
+            return Err(Error::Unsupported {
+                feature: "$UpCase 表大小不是 128 KiB",
+            });
+        }
+
+        let mut bytes = vec![0u8; size];
+        let read = self.read_entry_data(&entry, 0, &mut bytes)?;
+
+        if read != size {
+            return Err(Error::Unsupported {
+                feature: "$UpCase 表读取不完整",
+            });
+        }
+
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+
+        if units.len() != 65536 {
+            return Err(Error::Unsupported {
+                feature: "$UpCase 表条目数异常",
+            });
+        }
+
+        Ok(units)
+    }
+
+    fn record_entry(&mut self, index: u64) -> Result<DirEntry> {
+        let record_bytes = self.read_mft_record(index)?;
+        let record = MftRecord::parse(&record_bytes)?;
+
+        if record.header().is_directory() {
+            return Err(Error::Unsupported {
+                feature: "元数据记录是目录",
+            });
+        }
+
+        Ok(DirEntry {
+            file_reference: FileReference {
+                record_number: index,
+                sequence_number: record.header().sequence_number,
+            },
+            name: String::new(),
+            namespace: Namespace::Win32,
+            file_attributes: 0,
+        })
+    }
+
+    fn validate_reference(&self, record: &MftRecord<'_>, entry: &DirEntry) -> Result<()> {
+        if record.header().sequence_number != entry.file_reference.sequence_number {
+            return Err(Error::StaleReference {
+                record_number: entry.file_reference.record_number,
+            });
+        }
+
+        if record.header().is_directory() {
+            return Err(Error::Unsupported {
+                feature: "把目录当作文件读取",
+            });
+        }
+
+        Ok(())
+    }
+
+    fn read_entry_data(
+        &mut self,
+        entry: &DirEntry,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        let record_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+        let record = MftRecord::parse(&record_bytes)?;
+        self.validate_reference(&record, entry)?;
+
+        let stream = self.resolve_stream(
+            &record,
+            entry.file_reference.record_number,
+            ATTRIBUTE_DATA,
+            &[EMPTY_NAME],
+        )?;
+
+        let flags = match &stream {
+            ResolvedStream::Resident { flags, .. } => *flags,
+            ResolvedStream::NonResident { flags, .. } => *flags,
+        };
+        check_data_flags(flags)?;
+
+        let bytes_per_cluster = self.boot.bytes_per_cluster as u64;
+
+        match stream {
+            ResolvedStream::Resident { value, .. } => {
+                let size = value.len() as u64;
+                let available = size.saturating_sub(offset);
+                let len = (buf.len() as u64).min(available) as usize;
+
+                if len == 0 {
+                    return Ok(0);
+                }
+
+                let start = usize::try_from(offset).map_err(|_| Error::Overflow {
+                    context: "resident offset",
+                })?;
+                buf[..len].copy_from_slice(&value[start..start + len]);
+
+                Ok(len)
+            }
+            ResolvedStream::NonResident {
+                runs,
+                data_size,
+                initialized_size,
+                ..
+            } => {
+                let available = data_size.saturating_sub(offset);
+                let len = (buf.len() as u64).min(available) as usize;
+
+                if len == 0 {
+                    return Ok(0);
+                }
+
+                let initialized = initialized_size.saturating_sub(offset);
+                let initialized_len = (len as u64).min(initialized) as usize;
+
+                if initialized_len > 0 {
+                    read_stream(
+                        &mut self.reader,
+                        &runs,
+                        bytes_per_cluster,
+                        offset,
+                        &mut buf[..initialized_len],
+                    )?;
+                }
+
+                if initialized_len < len {
+                    buf[initialized_len..len].fill(0);
+                }
+
+                Ok(len)
+            }
+        }
+    }
+}
+
+fn bootstrap<R: ReadAt>(reader: &mut R, boot: &BootSector) -> Result<(Runlist, usize)> {
+    let record_size = boot.bytes_per_file_record as usize;
+    let mft_offset = boot
+        .mft_lcn
+        .checked_mul(boot.bytes_per_cluster as u64)
+        .ok_or(Error::Overflow {
+            context: "MFT offset",
+        })?;
+
+    let mut record_bytes = vec![0u8; record_size];
+    reader.read_exact_at(mft_offset, &mut record_bytes)?;
+    apply_fixup(&mut record_bytes, boot.bytes_per_sector as usize)?;
+
+    let record = MftRecord::parse(&record_bytes)?;
+    ensure_mft_data_not_segmented(&record)?;
+    let data = find_unnamed_data(&record)?;
+    let mft_runs = data.runlist()?.ok_or(Error::Unsupported {
+        feature: "驻留的 $MFT 数据",
+    })?;
+
+    if mft_runs.runs().first().map(|run| run.vcn) != Some(0) {
+        return Err(Error::InconsistentGeometry {
+            field: "$MFT data runlist start",
+        });
+    }
+
+    Ok((mft_runs, record_size))
+}
+
+fn ensure_mft_data_not_segmented(record: &MftRecord<'_>) -> Result<()> {
+    for attribute in record.attributes() {
+        let attribute = attribute?;
+
+        if attribute.header().type_code != ATTRIBUTE_ATTRIBUTE_LIST {
+            continue;
+        }
+
+        let value = attribute.resident_value().ok_or(Error::Unsupported {
+            feature: "非驻留 $MFT ATTRIBUTE_LIST",
+        })?;
+        let list = AttributeList::parse(value)?;
+
+        for entry in list.entries() {
+            let entry = entry?;
+
+            if entry.type_code == ATTRIBUTE_DATA
+                && entry.is_unnamed()
+                && (entry.file_reference.record_number != 0 || entry.lowest_vcn != 0)
+            {
+                return Err(Error::Unsupported {
+                    feature: "分段 $MFT 数据引导",
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_geometry(geometry: &NtfsVolumeData, boot: &BootSector) -> Result<()> {
+    let checks = [
+        (
+            "bytes_per_sector",
+            geometry.bytes_per_sector == boot.bytes_per_sector as u32,
+        ),
+        (
+            "bytes_per_cluster",
+            geometry.bytes_per_cluster == boot.bytes_per_cluster,
+        ),
+        (
+            "bytes_per_file_record",
+            geometry.bytes_per_file_record == boot.bytes_per_file_record,
+        ),
+        ("mft_start_lcn", geometry.mft_start_lcn == boot.mft_lcn),
+        (
+            "mft2_start_lcn",
+            geometry.mft2_start_lcn == boot.mft_mirror_lcn,
+        ),
+        (
+            "number_sectors",
+            geometry.number_sectors == boot.total_sectors,
+        ),
+        ("total_clusters", geometry.total_clusters == boot.total_clusters),
+    ];
+
+    for (field, matches) in checks {
+        if !matches {
+            return Err(Error::InconsistentGeometry { field });
+        }
+    }
+
+    Ok(())
+}
+
+fn find_unnamed_data<'a>(record: &MftRecord<'a>) -> Result<Attribute<'a>> {
+    for attribute in record.attributes() {
+        let attribute = attribute?;
+
+        if attribute.header().type_code == ATTRIBUTE_DATA && attribute.is_unnamed() {
+            return Ok(attribute);
+        }
+    }
+
+    Err(Error::AttributeNotFound {
+        name: "$MFT::$DATA",
+    })
+}
+
+struct ResolvedAttribute {
+    lowest_vcn: u64,
+    flags: u16,
+    data: AttributeData,
+    resident: Option<Vec<u8>>,
+    runs: Option<Runlist>,
+}
+
+impl ResolvedAttribute {
+    fn from_attribute(attribute: &Attribute<'_>) -> Result<Self> {
+        let data = attribute.header().data;
+        let flags = attribute.header().flags;
+
+        match data {
+            AttributeData::Resident { .. } => {
+                let value = attribute.resident_value().ok_or(Error::InconsistentGeometry {
+                    field: "resident attribute value",
+                })?;
+
+                Ok(Self {
+                    lowest_vcn: 0,
+                    flags,
+                    data,
+                    resident: Some(value.to_vec()),
+                    runs: None,
+                })
+            }
+            AttributeData::NonResident { lowest_vcn, .. } => {
+                let runs = attribute.runlist()?.ok_or(Error::InconsistentGeometry {
+                    field: "non-resident attribute runlist",
+                })?;
+
+                Ok(Self {
+                    lowest_vcn: lowest_vcn as u64,
+                    flags,
+                    data,
+                    resident: None,
+                    runs: Some(runs),
+                })
+            }
+        }
+    }
+}
+
+enum ResolvedStream {
+    Resident {
+        value: Vec<u8>,
+        flags: u16,
+    },
+    NonResident {
+        runs: Runlist,
+        data_size: u64,
+        initialized_size: u64,
+        flags: u16,
+    },
+}
+
+fn merge_non_resident(mut attributes: Vec<ResolvedAttribute>) -> Result<ResolvedStream> {
+    attributes.sort_by_key(|attribute| attribute.lowest_vcn);
+
+    let Some(first) = attributes.first() else {
+        return Err(Error::AttributeNotFound {
+            name: "非驻留属性",
+        });
+    };
+
+    if first.lowest_vcn != 0 {
+        return Err(Error::InconsistentGeometry {
+            field: "attribute extent start",
+        });
+    }
+
+    let (data_size, initialized_size) = match first.data {
+        AttributeData::NonResident {
+            data_size,
+            initialized_size,
+            ..
+        } => (data_size, initialized_size),
+        _ => {
+            return Err(Error::InconsistentGeometry {
+                field: "attribute extent type",
+            });
+        }
+    };
+    let flags = first.flags;
+    let mut extents = Vec::with_capacity(attributes.len());
+
+    for attribute in attributes {
+        if attribute.flags != flags {
+            return Err(Error::InconsistentGeometry {
+                field: "attribute extent flags",
+            });
+        }
+
+        let runs = attribute.runs.ok_or(Error::InconsistentGeometry {
+            field: "attribute extent runlist",
+        })?;
+        extents.push(runs);
+    }
+
+    let runs = Runlist::merge(&extents)?;
+
+    Ok(ResolvedStream::NonResident {
+        runs,
+        data_size,
+        initialized_size,
+        flags,
+    })
+}
+
+fn attribute_lowest_vcn(attribute: &Attribute<'_>) -> u64 {
+    match attribute.header().data {
+        AttributeData::Resident { .. } => 0,
+        AttributeData::NonResident { lowest_vcn, .. } => lowest_vcn as u64,
+    }
+}
+
+fn name_matches(name: &[u8], candidates: &[&[u8]]) -> bool {
+    candidates.contains(&name)
+}
+
+fn check_data_flags(flags: u16) -> Result<()> {
+    if flags & 0x0001 != 0 {
+        return Err(Error::Unsupported { feature: "压缩文件" });
+    }
+
+    if flags & 0x4000 != 0 {
+        return Err(Error::Unsupported { feature: "加密文件" });
+    }
+
+    Ok(())
+}
+
+/// 按 `$UpCase` 表比较两个 UTF-16 字符串。
+fn upcase_eq(table: &[u16], left: &str, right: &str) -> bool {
+    let mut left = left.encode_utf16();
+    let mut right = right.encode_utf16();
+
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(left), Some(right)) => {
+                let left = table.get(left as usize).copied().unwrap_or(left);
+                let right = table.get(right as usize).copied().unwrap_or(right);
+
+                if left != right {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn collect_index_entries<'a>(
+    iter: IndexEntryIter<'a>,
+    entries: &mut Vec<DirEntry>,
+    pending: &mut Vec<u64>,
+) -> Result<()> {
+    for entry in iter {
+        let entry = entry?;
+
+        if let Some(subnode) = entry.subnode {
+            pending.push(subnode);
+        }
+
+        if entry.is_last() {
+            continue;
+        }
+
+        let Some(file_name) = entry.file_name else {
+            continue;
+        };
+
+        // 8.3 短名是同一文件的别名，目录列表里不重复展示。
+        if file_name.namespace == Namespace::Dos {
+            continue;
+        }
+
+        entries.push(DirEntry {
+            file_reference: entry.file_reference,
+            name: file_name.name_lossy(),
+            namespace: file_name.namespace,
+            file_attributes: file_name.flags,
+        });
+    }
+
+    Ok(())
+}
+
+/// 按数据运行列表读取一段属性流。
+fn read_stream<R: ReadAt>(
+    reader: &mut R,
+    runs: &Runlist,
+    bytes_per_cluster: u64,
+    mut offset: u64,
+    mut buf: &mut [u8],
+) -> Result<()> {
+    if bytes_per_cluster == 0 {
+        return Err(Error::InconsistentGeometry {
+            field: "bytes_per_cluster",
+        });
+    }
+
+    while !buf.is_empty() {
+        let vcn = offset / bytes_per_cluster;
+        let in_cluster = offset % bytes_per_cluster;
+
+        let run = runs.find_run(vcn).ok_or(Error::MissingRun { vcn })?;
+        let run_end_vcn = run
+            .vcn
+            .checked_add(run.clusters)
+            .ok_or(Error::Overflow { context: "run end VCN" })?;
+        let run_end_offset = run_end_vcn
+            .checked_mul(bytes_per_cluster)
+            .ok_or(Error::Overflow {
+                context: "run end offset",
+            })?;
+        let available = run_end_offset
+            .checked_sub(offset)
+            .ok_or(Error::MissingRun { vcn })?;
+
+        if available == 0 {
+            return Err(Error::MissingRun { vcn });
+        }
+
+        let chunk = (buf.len() as u64).min(available) as usize;
+
+        match run.lcn {
+            Some(lcn) => {
+                let run_offset = vcn
+                    .checked_sub(run.vcn)
+                    .ok_or(Error::Overflow { context: "run VCN offset" })?;
+                let disk_offset = lcn
+                    .checked_mul(bytes_per_cluster)
+                    .and_then(|value| {
+                        run_offset
+                            .checked_mul(bytes_per_cluster)
+                            .and_then(|offset| value.checked_add(offset))
+                    })
+                    .and_then(|value| value.checked_add(in_cluster))
+                    .ok_or(Error::Overflow {
+                        context: "disk offset",
+                    })?;
+
+                reader.read_exact_at(disk_offset, &mut buf[..chunk])?;
+            }
+            None => buf[..chunk].fill(0),
+        }
+
+        offset = offset.checked_add(chunk as u64).ok_or(Error::Overflow {
+            context: "stream offset",
+        })?;
+        buf = &mut buf[chunk..];
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upcase_eq;
+
+    #[test]
+    fn upcase_comparison_uses_table() {
+        let mut table: Vec<u16> = (0..=u16::MAX).collect();
+
+        for letter in b'a'..=b'z' {
+            table[letter as usize] = (letter as u16) - 0x20;
+        }
+
+        table[0x017F] = 'S' as u16;
+
+        assert!(upcase_eq(&table, "$UpCase", "$UPCA\u{017F}E"));
+        assert!(!upcase_eq(&table, "abc", "abd"));
+    }
+}

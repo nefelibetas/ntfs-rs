@@ -1,0 +1,149 @@
+//! 真实卷上的 MFT 读取集成测试。
+//!
+//! 打开原始卷需要管理员权限；没有权限时打印跳过原因并返回。
+
+use std::path::Path;
+
+use ntfs::{DirEntry, NtfsVolume};
+use ntfs_core::{FileReference, MftRecord, Namespace, ATTRIBUTE_DATA};
+use ntfs_win32::{volumes, Error as Win32Error};
+
+fn system_volume() -> ntfs_win32::Volume {
+    let system_letter = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|value| value.chars().next())
+        .unwrap_or('C');
+
+    volumes()
+        .expect("枚举卷失败")
+        .into_iter()
+        .find(|volume| volume.drive_letter() == Some(system_letter))
+        .expect("没有找到系统盘")
+}
+
+#[test]
+fn opens_system_volume_and_reads_mft() {
+    let volume = system_volume();
+
+    let raw = match volume.open_raw() {
+        Ok(raw) => raw,
+        Err(Win32Error::AccessDenied { .. }) => {
+            eprintln!("跳过 MFT 集成测试：当前进程没有管理员权限");
+            return;
+        }
+        Err(error) => panic!("打开原始卷失败: {error}"),
+    };
+
+    let mut ntfs = NtfsVolume::open(raw).expect("打开 NTFS 卷失败");
+
+    assert!(ntfs.boot().bytes_per_file_record >= 512);
+    assert!(!ntfs.mft_runs().runs().is_empty(), "$MFT 运行列表不应为空");
+
+    let record0_bytes = ntfs.read_mft_record(0).expect("读取 MFT 记录 0 失败");
+    let record0 = MftRecord::parse(&record0_bytes).expect("解析 MFT 记录 0 失败");
+
+    assert_eq!(record0.header().record_number, 0);
+    assert!(record0.header().is_in_use(), "$MFT 记录应处于使用状态");
+
+    let mut has_data = false;
+
+    for attribute in record0.attributes() {
+        let attribute = attribute.expect("解析 $MFT 属性失败");
+
+        if attribute.header().type_code == ATTRIBUTE_DATA && attribute.is_unnamed() {
+            has_data = true;
+
+            let runs = attribute
+                .runlist()
+                .expect("解析 $MFT 数据运行列表失败")
+                .expect("$MFT 无名 $DATA 应为非驻留属性");
+
+            assert!(!runs.runs().is_empty(), "$MFT 运行列表不应为空");
+        }
+    }
+
+    assert!(has_data, "$MFT 没有无名 $DATA 属性");
+
+    let root_bytes = ntfs.read_mft_record(5).expect("读取根目录记录失败");
+    let root = MftRecord::parse(&root_bytes).expect("解析根目录记录失败");
+
+    assert_eq!(root.header().record_number, 5);
+    assert!(root.header().is_directory(), "记录 5 应为目录");
+
+    let entries = ntfs.list_directory(5).expect("枚举根目录失败");
+    assert!(!entries.is_empty(), "根目录不应为空");
+    assert!(
+        entries.iter().all(|entry| !entry.name.is_empty()),
+        "目录项名称不应为空"
+    );
+    assert!(
+        entries.iter().any(DirEntry::is_directory),
+        "根目录下应至少有一个子目录"
+    );
+
+    let boot_entry = ntfs.lookup("$Boot").expect("查找 $Boot 失败");
+    assert!(!boot_entry.is_directory());
+
+    let mut signature = [0u8; 8];
+    let read = ntfs
+        .read_file_range(&boot_entry, 3, &mut signature)
+        .expect("读取 $Boot 区间失败");
+    assert_eq!(read, 8);
+    assert_eq!(&signature, b"NTFS    ");
+
+    let boot = ntfs.read_file("$Boot").expect("读取 $Boot 全文件失败");
+    assert!(boot.len() >= 512);
+    assert_eq!(&boot[3..11], b"NTFS    ");
+
+    let windows = ntfs.lookup("windows").expect("大小写不敏感查找失败");
+    assert!(windows.is_directory());
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let root_prefix = format!("{system_drive}\\");
+
+    if let Ok(relative) = manifest_dir.strip_prefix(&root_prefix) {
+        let query = relative.to_string_lossy().replace('/', "\\");
+        let entry = ntfs.lookup(&query).expect("多级目录查找失败");
+        assert!(entry.is_directory(), "crate 目录应为目录");
+    } else {
+        eprintln!("跳过多级目录查找：仓库不在系统盘根路径下");
+    }
+
+    let upcase_bytes = ntfs.read_mft_record(10).expect("读取 $UpCase 记录失败");
+    let upcase_record = MftRecord::parse(&upcase_bytes).expect("解析 $UpCase 记录失败");
+    let upcase_entry = DirEntry {
+        file_reference: FileReference {
+            record_number: 10,
+            sequence_number: upcase_record.header().sequence_number,
+        },
+        name: "$UpCase".to_string(),
+        namespace: Namespace::Win32,
+        file_attributes: 0,
+    };
+
+    let mut table_bytes = vec![0u8; 128 * 1024];
+    let read = ntfs
+        .read_file_range(&upcase_entry, 0, &mut table_bytes)
+        .expect("读取 $UpCase 表失败");
+    assert_eq!(read, 128 * 1024);
+
+    let table: Vec<u16> = table_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    assert_eq!(table.len(), 65536);
+    assert_eq!(table['a' as usize], 'A' as u16);
+    assert_eq!(table['s' as usize], 'S' as u16);
+
+    assert!(matches!(
+        ntfs.lookup("$Boot\\x"),
+        Err(ntfs::Error::NotDirectory { .. })
+    ));
+    assert!(matches!(
+        ntfs.lookup("no-such-entry"),
+        Err(ntfs::Error::PathNotFound { .. })
+    ));
+}
