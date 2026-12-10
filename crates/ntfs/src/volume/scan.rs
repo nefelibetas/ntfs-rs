@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::file::FileInfo;
 use crate::usn::{UsnBatch, UsnEvent};
 
-use super::{NtfsVolume, ReadAt, RecoveryStatus};
+use super::{NtfsVolume, ReadAt};
 
 /// `$LogFile` 页面大小。
 pub const LOG_PAGE_SIZE: usize = 4096;
@@ -63,18 +63,6 @@ impl<R: ReadAt> NtfsVolume<R> {
         })?;
 
         self.file_info_at(reference)
-    }
-
-    /// 按 USN 事件的文件引用计算恢复簇占用状态。
-    pub fn usn_event_recovery_status(
-        &mut self,
-        event: &UsnEvent,
-    ) -> Result<RecoveryStatus> {
-        let reference = event.file_reference().ok_or(Error::Unsupported {
-            feature: "128 位 USN 文件 ID",
-        })?;
-
-        self.recovery_status(reference)
     }
 }
 

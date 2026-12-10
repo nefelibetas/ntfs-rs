@@ -1,6 +1,7 @@
 //! 合成镜像验证相对符号链接的路径跟随。
 
 use ntfs::{Error, LogPageKind, NtfsVolume, ReadAt, UsnEvent};
+use ntfs_recovery::RecoveryExt;
 use ntfs_core::{
     BootSector, FileId, FileReference, ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ROOT,
     ATTRIBUTE_REPARSE_POINT,
@@ -701,4 +702,31 @@ fn scans_raw_magic() {
         .expect("读取雕刻非驻留删除记录失败");
     assert_eq!(data.len(), DELETED_DATA_SIZE as usize);
     assert!(data.iter().all(|byte| *byte == 0xAB));
+}
+
+#[test]
+fn scans_mft_in_batches() {
+    let mut volume = NtfsVolume::open_with_boot(MemoryImage { data: image() }, boot())
+        .expect("打开合成卷失败");
+    let end = volume.mft_record_count();
+
+    let mut expected = Vec::new();
+    volume
+        .scan_mft_range(0, end, |_volume, index, bytes| {
+            assert_eq!(bytes.len(), _volume.record_size());
+            expected.push(index);
+            Ok(())
+        })
+        .expect("逐条扫描 MFT 失败");
+
+    let mut actual = Vec::new();
+    volume
+        .scan_mft_batched(0, end, volume.record_size() * 2, |_volume, index, bytes| {
+            assert_eq!(bytes.len(), _volume.record_size());
+            actual.push(index);
+            Ok(())
+        })
+        .expect("批量扫描 MFT 失败");
+
+    assert_eq!(actual, expected);
 }

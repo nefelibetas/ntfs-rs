@@ -1,0 +1,9 @@
+[package]
+name = "ntfs-recovery"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+ntfs = { path = "../ntfs" }
+ntfs-core = { path = "../ntfs-core" }

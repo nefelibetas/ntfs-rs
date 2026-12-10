@@ -15,6 +15,14 @@ name = "ntfs-core"
 version = "0.1.0"
 
 [[package]]
+name = "ntfs-recovery"
+version = "0.1.0"
+dependencies = [
+ "ntfs",
+ "ntfs-core",
+]
+
+[[package]]
 name = "ntfs-win32"
 version = "0.1.0"
 dependencies = [

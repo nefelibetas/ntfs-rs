@@ -65,7 +65,7 @@ impl<R: ReadAt> NtfsVolume<R> {
     }
 
     /// 从已经解析的记录读取文件元数据。
-    pub(super) fn file_info_from_record(
+    pub fn file_info_from_record(
         &mut self,
         record: &MftRecord<'_>,
         reference: FileReference,

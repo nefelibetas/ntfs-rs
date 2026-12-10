@@ -25,7 +25,7 @@ mod scan;
 
 pub use data::DataStream;
 pub use mft::{
-    CarvedMftRecord, MftIter, MftRecordBuffer, RecoveryCandidate, RecoveryEntry, RecoveryStatus,
+    MftIter, MftRecordBuffer,
 };
 pub use scan::{LogPageKind, LOG_PAGE_SIZE};
 

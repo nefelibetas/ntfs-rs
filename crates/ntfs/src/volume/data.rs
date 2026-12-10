@@ -107,10 +107,24 @@ impl<R: ReadAt> NtfsVolume<R> {
         let record_bytes = self.read_mft_record(reference.record_number)?;
         let record = MftRecord::parse(&record_bytes)?;
 
-        self.open_data_stream_from_record(&record, reference, name)
+        self.open_data_stream_from_record_bytes(&record, reference, name)
     }
 
-    pub(super) fn open_data_stream_from_record(
+    pub fn open_data_stream_from_record(
+        &mut self,
+        record: &MftRecord<'_>,
+        reference: FileReference,
+        name: &str,
+    ) -> Result<DataStream> {
+        let encoded: Vec<u8> = name
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+
+        self.open_data_stream_from_record_bytes(record, reference, &encoded)
+    }
+
+    fn open_data_stream_from_record_bytes(
         &mut self,
         record: &MftRecord<'_>,
         reference: FileReference,

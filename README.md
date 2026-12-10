@@ -1,12 +1,13 @@
 # ntfs-rs
 
-Windows 上的只读 NTFS 库，分为三层：
+Windows 上的只读 NTFS 库，分为四层：
 
 | crate | 职责 |
 |---|---|
 | `ntfs-win32` | Win32 FFI：卷枚举、原始卷读取、USN 日志查询 |
 | `ntfs-core` | 纯字节解析：引导扇区、MFT、属性、索引、运行列表、压缩、USN、`$LogFile` 页面 |
-| `ntfs` | 组合层：打开卷、路径查找、目录枚举、文件/流读取、MFT 扫描、恢复候选 |
+| `ntfs` | 通用只读访问：打开卷、路径查找、目录枚举、文件/流读取、MFT 扫描、原始卷读取 |
+| `ntfs-recovery` | 恢复策略：删除记录扫描、簇占用判断、原始雕刻 |
 
 ## 快速开始
 
@@ -76,6 +77,20 @@ for buffer in ntfs.iter_mft_range(0, 16) {
     println!("{} in_use={}", buffer.index(), record.header().is_in_use());
 }
 
+// 批量扫描复用读取缓冲，适合构建全卷索引。
+ntfs.scan_mft_batched(0, ntfs.mft_record_count(), 1024 * 1024, |_volume, index, bytes| {
+    if let Ok(record) = ntfs_core::MftRecord::parse(bytes) {
+        println!("{index} in_use={}", record.header().is_in_use());
+    }
+    Ok(())
+})?;
+```
+
+恢复能力在单独的 `ntfs-recovery` crate：
+
+```rust
+use ntfs_recovery::RecoveryExt;
+
 for candidate in ntfs.scan_deleted_intact() {
     let name = candidate.entry.primary_name().unwrap_or("<unknown>");
     let status = candidate.status;
@@ -84,16 +99,19 @@ for candidate in ntfs.scan_deleted_intact() {
 }
 ```
 
-恢复相关能力：
+`ntfs-recovery` 提供：
 
 - `scan_deleted` / `scan_deleted_with_status` / `scan_deleted_intact`
 - `recovery_status`：用 `$Bitmap` 判断数据簇是否已被重新占用
 - `read_recovery` / `open_recovery_stream`
+- `carve_file_records`：从原始卷雕刻 `FILE` 记录
+- `CarvedMftRecord::file_info` / `open_data_stream` / `read_data`
+
+`ntfs` 保留通用原始读取原语：
+
 - `read_mft_record_raw` / `scan_mft_raw`
 - `read_raw_at` / `scan_raw_magic`
 - `scan_raw_file_records` / `scan_raw_index_blocks`
-- `carve_file_records`：从原始卷雕刻 `FILE` 记录
-- `CarvedMftRecord::file_info` / `open_data_stream` / `read_data`
 
 `$MFT` 记录 0 解析失败时会回退到 `$MFTMirr`。
 
@@ -112,7 +130,7 @@ for event in batch.events {
 }
 ```
 
-事件可以通过 `usn_event_info` / `usn_event_recovery_status` 映射到当前 MFT 记录和恢复状态。
+事件可以通过 `usn_event_info` 映射到当前 MFT 记录；恢复状态由 `ntfs-recovery` 的 `usn_event_recovery_status` 提供。
 
 ## `$LogFile`
 
@@ -139,8 +157,8 @@ let records = parse_page_records(record_page_bytes, &record_page, &restart.area)
 ## 验证
 
 ```text
-cargo test -p ntfs-core -p ntfs
-cargo clippy -p ntfs-core -p ntfs --all-targets -- -D warnings
+cargo test -p ntfs-core -p ntfs -p ntfs-recovery
+cargo clippy -p ntfs-core -p ntfs -p ntfs-recovery --all-targets -- -D warnings
 ```
 
 真实卷集成测试使用系统盘，没有管理员权限时会跳过。
