@@ -237,7 +237,9 @@ fn reusable_stream_reads_repeated_ranges() {
         file_attributes: 0,
     };
 
-    let stream = volume.open_data_stream(&entry).expect("打开数据流失败");
+    let stream = volume
+        .open_data_stream_at(entry.file_reference)
+        .expect("打开数据流失败");
     assert_eq!(stream.size(), DATA_SIZE);
 
     let mut first = [0u8; 32];

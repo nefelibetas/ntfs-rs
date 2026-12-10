@@ -213,6 +213,36 @@ impl<R: ReadAt> NtfsVolume<R> {
         }
     }
 
+    /// 按文件引用解析当前路径。
+    ///
+    /// 目录返回自身路径，文件返回父目录加文件名；根目录返回空字符串。
+    /// 序列号不匹配时返回 `StaleReference`。
+    pub fn resolve_path(&mut self, reference: FileReference) -> Result<String> {
+        if reference.record_number == 5 {
+            let record_bytes = self.read_mft_record(5)?;
+            let record = MftRecord::parse(&record_bytes)?;
+            self.validate_sequence(&record, reference)?;
+            return Ok(String::new());
+        }
+
+        let record_bytes = self.read_mft_record(reference.record_number)?;
+        let record = MftRecord::parse(&record_bytes)?;
+        self.validate_sequence(&record, reference)?;
+
+        if record.header().is_directory() {
+            return self.path_of_directory(reference);
+        }
+
+        let (name, parent) = file_name_of_record(&record)?;
+        let parent_path = self.path_of_directory(parent)?;
+
+        if parent_path.is_empty() {
+            Ok(name)
+        } else {
+            Ok(format!("{parent_path}\\{name}"))
+        }
+    }
+
     fn path_of_directory(&mut self, reference: FileReference) -> Result<String> {
         let mut components = Vec::new();
         let mut current = reference;
@@ -232,46 +262,15 @@ impl<R: ReadAt> NtfsVolume<R> {
 
             let record_bytes = self.read_mft_record(current.record_number)?;
             let record = MftRecord::parse(&record_bytes)?;
-
-            if record.header().sequence_number != current.sequence_number {
-                return Err(Error::StaleReference {
-                    record_number: current.record_number,
-                });
-            }
+            self.validate_sequence(&record, current)?;
 
             if !record.header().is_directory() {
                 return Err(Error::Unsupported {
-                    feature: "USN 父引用不是目录",
+                    feature: "父引用不是目录",
                 });
             }
 
-            let mut chosen = None;
-            let mut fallback = None;
-
-            for attribute in record.attributes() {
-                let attribute = attribute?;
-
-                if attribute.header().type_code != ATTRIBUTE_FILE_NAME {
-                    continue;
-                }
-
-                let file_name = attribute.as_file_name()?;
-                let value = (file_name.name_lossy(), file_name.parent);
-
-                if file_name.namespace.is_win32() {
-                    chosen = Some(value);
-                    break;
-                }
-
-                if fallback.is_none() {
-                    fallback = Some(value);
-                }
-            }
-
-            let (name, parent) = chosen.or(fallback).ok_or(Error::AttributeNotFound {
-                name: "$FILE_NAME",
-            })?;
-
+            let (name, parent) = file_name_of_record(&record)?;
             components.push(name);
             current = parent;
         }
@@ -317,18 +316,26 @@ impl<R: ReadAt> NtfsVolume<R> {
         })
     }
 
-    pub(super) fn validate_sequence(&self, record: &MftRecord<'_>, entry: &DirEntry) -> Result<()> {
-        if record.header().sequence_number != entry.file_reference.sequence_number {
+    pub(super) fn validate_sequence(
+        &self,
+        record: &MftRecord<'_>,
+        reference: FileReference,
+    ) -> Result<()> {
+        if record.header().sequence_number != reference.sequence_number {
             return Err(Error::StaleReference {
-                record_number: entry.file_reference.record_number,
+                record_number: reference.record_number,
             });
         }
 
         Ok(())
     }
 
-    pub(super) fn validate_reference(&self, record: &MftRecord<'_>, entry: &DirEntry) -> Result<()> {
-        self.validate_sequence(record, entry)?;
+    pub(super) fn validate_reference(
+        &self,
+        record: &MftRecord<'_>,
+        reference: FileReference,
+    ) -> Result<()> {
+        self.validate_sequence(record, reference)?;
 
         if record.header().is_directory() {
             return Err(Error::Unsupported {
@@ -338,6 +345,35 @@ impl<R: ReadAt> NtfsVolume<R> {
 
         Ok(())
     }
+}
+
+fn file_name_of_record(record: &MftRecord<'_>) -> Result<(String, FileReference)> {
+    let mut chosen = None;
+    let mut fallback = None;
+
+    for attribute in record.attributes() {
+        let attribute = attribute?;
+
+        if attribute.header().type_code != ATTRIBUTE_FILE_NAME {
+            continue;
+        }
+
+        let file_name = attribute.as_file_name()?;
+        let value = (file_name.name_lossy(), file_name.parent);
+
+        if file_name.namespace.is_win32() {
+            chosen = Some(value);
+            break;
+        }
+
+        if fallback.is_none() {
+            fallback = Some(value);
+        }
+    }
+
+    chosen
+        .or(fallback)
+        .ok_or(Error::AttributeNotFound { name: "$FILE_NAME" })
 }
 
 fn upcase_cmp(table: &[u16], left: &str, right: &str) -> Ordering {

@@ -113,6 +113,35 @@ fn opens_system_volume_and_reads_mft() {
         .iter()
         .any(|stream| stream.name.is_empty() && stream.size == 8192));
 
+    let streams_by_reference = ntfs
+        .list_data_streams_at(boot_entry.file_reference)
+        .expect("按引用列出 $Boot 数据流失败");
+    assert!(streams_by_reference
+        .iter()
+        .any(|stream| stream.name.is_empty() && stream.size == 8192));
+
+    let info_by_reference = ntfs
+        .file_info_at(boot_entry.file_reference)
+        .expect("按引用读取 $Boot 元数据失败");
+    assert_eq!(info_by_reference.data_size, 8192);
+
+    let boot_stream = ntfs
+        .open_data_stream_at(boot_entry.file_reference)
+        .expect("按引用打开 $Boot 数据流失败");
+    assert_eq!(boot_stream.size(), 8192);
+    let mut stream_signature = [0u8; 8];
+    let read = boot_stream
+        .read(&mut ntfs, 3, &mut stream_signature)
+        .expect("按引用读取 $Boot 区间失败");
+    assert_eq!(read, 8);
+    assert_eq!(&stream_signature, b"NTFS    ");
+
+    assert_eq!(
+        ntfs.resolve_path(boot_entry.file_reference)
+            .expect("解析 $Boot 路径失败"),
+        "$Boot"
+    );
+
     let mut named = [0u8; 8];
     let read = ntfs
         .read_named_stream_range(&boot_entry, "", 3, &mut named)
@@ -122,6 +151,12 @@ fn opens_system_volume_and_reads_mft() {
 
     let windows = ntfs.lookup("windows").expect("大小写不敏感查找失败");
     assert!(windows.is_directory());
+    assert_eq!(
+        ntfs.resolve_path(windows.file_reference)
+            .expect("解析 Windows 目录路径失败")
+            .to_ascii_lowercase(),
+        "windows"
+    );
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
@@ -131,6 +166,14 @@ fn opens_system_volume_and_reads_mft() {
         let query = relative.to_string_lossy().replace('/', "\\");
         let entry = ntfs.lookup(&query).expect("多级目录查找失败");
         assert!(entry.is_directory(), "crate 目录应为目录");
+
+        let resolved = ntfs
+            .resolve_path(entry.file_reference)
+            .expect("按引用解析多级目录失败");
+        assert!(
+            resolved.eq_ignore_ascii_case(&query),
+            "解析路径 {resolved} 与查询 {query} 不一致"
+        );
     } else {
         eprintln!("跳过多级目录查找：仓库不在系统盘根路径下");
     }

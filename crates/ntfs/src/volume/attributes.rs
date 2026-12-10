@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use ntfs_core::{
-    Attribute, AttributeData, AttributeList, FileName, MftRecord, ReparsePoint, Runlist,
-    StandardInformation, VolumeInformation, ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA,
+    Attribute, AttributeData, AttributeList, FileName, FileReference, MftRecord, ReparsePoint,
+    Runlist, StandardInformation, VolumeInformation, ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA,
     ATTRIBUTE_FILE_NAME, ATTRIBUTE_REPARSE_POINT, ATTRIBUTE_STANDARD_INFORMATION,
     ATTRIBUTE_VOLUME_INFORMATION, ATTRIBUTE_VOLUME_NAME,
 };
@@ -52,13 +52,18 @@ impl<R: ReadAt> NtfsVolume<R> {
 
     /// 读取文件元数据：标准信息、所有 `$FILE_NAME`、无名数据流大小。
     pub fn file_info(&mut self, entry: &DirEntry) -> Result<FileInfo> {
-        let record_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+        self.file_info_at(entry.file_reference)
+    }
+
+    /// 按文件引用读取文件元数据。
+    pub fn file_info_at(&mut self, reference: FileReference) -> Result<FileInfo> {
+        let record_bytes = self.read_mft_record(reference.record_number)?;
         let record = MftRecord::parse(&record_bytes)?;
-        self.validate_sequence(&record, entry)?;
+        self.validate_sequence(&record, reference)?;
 
         let attributes = self.resolve_attributes_matching(
             &record,
-            entry.file_reference.record_number,
+            reference.record_number,
             |kind, name| {
                 name.is_empty()
                     && matches!(
@@ -139,7 +144,7 @@ impl<R: ReadAt> NtfsVolume<R> {
         };
 
         Ok(FileInfo {
-            file_reference: entry.file_reference,
+            file_reference: reference,
             is_directory,
             standard,
             names,
@@ -151,15 +156,17 @@ impl<R: ReadAt> NtfsVolume<R> {
 
     /// 列出文件的所有有名/无名 `$DATA` 流。
     pub fn list_data_streams(&mut self, entry: &DirEntry) -> Result<Vec<DataStreamInfo>> {
-        let record_bytes = self.read_mft_record(entry.file_reference.record_number)?;
-        let record = MftRecord::parse(&record_bytes)?;
-        self.validate_sequence(&record, entry)?;
+        self.list_data_streams_at(entry.file_reference)
+    }
 
-        let attributes = self.resolve_attributes_all(
-            &record,
-            entry.file_reference.record_number,
-            ATTRIBUTE_DATA,
-        )?;
+    /// 按文件引用列出所有 `$DATA` 流。
+    pub fn list_data_streams_at(&mut self, reference: FileReference) -> Result<Vec<DataStreamInfo>> {
+        let record_bytes = self.read_mft_record(reference.record_number)?;
+        let record = MftRecord::parse(&record_bytes)?;
+        self.validate_sequence(&record, reference)?;
+
+        let attributes =
+            self.resolve_attributes_all(&record, reference.record_number, ATTRIBUTE_DATA)?;
 
         let mut groups: Vec<(String, Vec<ResolvedAttribute>)> = Vec::new();
 
