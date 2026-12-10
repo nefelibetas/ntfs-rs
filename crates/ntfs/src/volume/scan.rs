@@ -59,4 +59,74 @@ impl NtfsVolume<RawVolume> {
             events,
         })
     }
+
+    /// 自动扩大缓冲区并收集当前可用的 USN 记录。
+    ///
+    /// 从 `since` 开始连续读取多批，直到没有新记录或 `next_usn` 不再前进。
+    /// 这可能返回大量事件，调用方应自行限制用途。
+    pub fn scan_usn_collect(
+        &mut self,
+        since: Option<i64>,
+        options: UsnReadOptions,
+    ) -> Result<UsnBatch> {
+        const INITIAL_BUFFER: usize = 64 * 1024;
+        const MAX_BUFFER: usize = 1024 * 1024;
+
+        let mut buffer_size = INITIAL_BUFFER;
+        let mut cursor = since;
+        let mut events = Vec::new();
+        let mut journal_id = 0;
+        let mut first_usn = 0;
+        let mut wrapped = false;
+        let mut next_usn;
+        let mut first_batch = true;
+        let mut grew = false;
+
+        loop {
+            let mut buffer = vec![0u8; buffer_size];
+            let requested = cursor;
+            let batch = self.scan_usn(cursor, options, &mut buffer)?;
+
+            if first_batch {
+                journal_id = batch.journal_id;
+                first_usn = batch.first_usn;
+                first_batch = false;
+            }
+
+            wrapped |= batch.wrapped;
+            next_usn = batch.next_usn;
+
+            if batch.events.is_empty() {
+                if let Some(requested) = requested
+                    && batch.next_usn == requested
+                    && !grew
+                    && buffer_size < MAX_BUFFER
+                {
+                    buffer_size *= 2;
+                    grew = true;
+                    continue;
+                }
+
+                break;
+            }
+
+            let no_progress = requested.is_some_and(|value| batch.next_usn <= value);
+            events.extend(batch.events);
+
+            if no_progress {
+                break;
+            }
+
+            cursor = Some(batch.next_usn);
+            grew = false;
+        }
+
+        Ok(UsnBatch {
+            journal_id,
+            first_usn,
+            next_usn,
+            wrapped,
+            events,
+        })
+    }
 }
