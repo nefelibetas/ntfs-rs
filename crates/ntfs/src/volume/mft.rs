@@ -150,14 +150,19 @@ impl<R: ReadAt> NtfsVolume<R> {
     ///
     /// 目录或没有数据流的记录会返回错误；调用方应先用
     /// `recovery_status` 判断簇是否可能已被覆盖。
-    pub fn read_recovery(&mut self, entry: &RecoveryEntry) -> Result<Vec<u8>> {
+    pub fn open_recovery_stream(&mut self, entry: &RecoveryEntry) -> Result<DataStream> {
         if entry.info.is_directory {
             return Err(Error::Unsupported {
                 feature: "恢复目录数据",
             });
         }
 
-        let stream = self.open_data_stream_at(entry.reference)?;
+        self.open_data_stream_at(entry.reference)
+    }
+
+    /// 读取一个恢复候选的无名 `$DATA` 流。
+    pub fn read_recovery(&mut self, entry: &RecoveryEntry) -> Result<Vec<u8>> {
+        let stream = self.open_recovery_stream(entry)?;
         let size = usize::try_from(stream.size()).map_err(|_| Error::Unsupported {
             feature: "恢复文件大小超出地址空间",
         })?;
@@ -173,6 +178,14 @@ impl<R: ReadAt> NtfsVolume<R> {
         data.truncate(read);
 
         Ok(data)
+    }
+
+    /// 只返回没有发现簇被重新占用的候选。
+    pub fn scan_deleted_intact(&mut self) -> Vec<RecoveryCandidate> {
+        self.scan_deleted_with_status()
+            .into_iter()
+            .filter(|candidate| candidate.likely_intact())
+            .collect()
     }
 
     /// 遍历指定范围内的 MFT 记录。
@@ -220,6 +233,18 @@ impl<R: ReadAt> NtfsVolume<R> {
 pub struct RecoveryEntry {
     pub reference: FileReference,
     pub info: FileInfo,
+}
+
+impl RecoveryEntry {
+    /// 优先返回 Win32 命名空间名称，否则返回第一个名称。
+    pub fn primary_name(&self) -> Option<&str> {
+        self.info
+            .names
+            .iter()
+            .find(|name| name.namespace.is_win32())
+            .or_else(|| self.info.names.first())
+            .map(|name| name.name.as_str())
+    }
 }
 
 /// 删除记录的数据占用状态。

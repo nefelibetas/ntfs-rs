@@ -411,6 +411,7 @@ fn scans_deleted_record_and_reads_data() {
         .expect("没有找到删除记录");
 
     assert_eq!(entry.info.names[0].name, "deleted.bin");
+    assert_eq!(entry.primary_name(), Some("deleted.bin"));
     assert_eq!(entry.info.data_size, b"deleted data".len() as u64);
 
     let status = volume
@@ -427,6 +428,11 @@ fn scans_deleted_record_and_reads_data() {
         .expect("带状态扫描没有找到删除记录");
     assert!(candidate.status.resident);
     assert!(candidate.likely_intact());
+
+    let intact = volume.scan_deleted_intact();
+    assert!(intact
+        .iter()
+        .any(|candidate| candidate.entry.reference.record_number == DELETED_RECORD));
 
     let recovered = volume
         .read_recovery(entry)
@@ -448,7 +454,13 @@ fn recovers_nonresident_deleted_data() {
         .expect("没有找到非驻留删除记录");
 
     assert_eq!(entry.info.names[0].name, "deleted-nr.bin");
+    assert_eq!(entry.primary_name(), Some("deleted-nr.bin"));
     assert_eq!(entry.info.data_size, DELETED_DATA_SIZE);
+
+    let stream = volume
+        .open_recovery_stream(entry)
+        .expect("打开非驻留删除记录流失败");
+    assert_eq!(stream.size(), DELETED_DATA_SIZE);
 
     let status = volume
         .recovery_status(entry.reference)
