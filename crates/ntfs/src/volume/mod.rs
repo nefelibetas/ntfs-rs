@@ -4,6 +4,7 @@
 //! 属性解析、目录索引、数据流读取和 MFT 引导分别放在子模块里，
 //! 避免单文件过大。
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use ntfs_core::{
@@ -139,19 +140,11 @@ impl<R: ReadAt> NtfsVolume<R> {
         let mut current = 5u64;
 
         for (index, component) in components.iter().enumerate() {
-            let entries = self.list_directory(current)?;
-            let mut found = None;
-
-            for entry in entries {
-                if self.names_equal(&entry.name, component)? {
-                    found = Some(entry);
-                    break;
-                }
-            }
-
-            let entry = found.ok_or_else(|| Error::PathNotFound {
-                path: path.to_string(),
-            })?;
+            let entry = self
+                .find_directory_entry(current, component)?
+                .ok_or_else(|| Error::PathNotFound {
+                    path: path.to_string(),
+                })?;
 
             if index + 1 == components.len() {
                 return Ok(entry);
@@ -294,13 +287,12 @@ impl<R: ReadAt> NtfsVolume<R> {
             feature: "目录层级过深",
         })
     }
-    fn names_equal(&mut self, left: &str, right: &str) -> Result<bool> {
-        if left.eq_ignore_ascii_case(right) {
-            return Ok(true);
-        }
-
+    pub(super) fn compare_names(&mut self, left: &str, right: &str) -> Result<Ordering> {
         if left.is_ascii() && right.is_ascii() {
-            return Ok(false);
+            return Ok(left
+                .bytes()
+                .map(|byte| byte.to_ascii_uppercase())
+                .cmp(right.bytes().map(|byte| byte.to_ascii_uppercase())));
         }
 
         self.ensure_upcase()?;
@@ -309,7 +301,7 @@ impl<R: ReadAt> NtfsVolume<R> {
             field: "$UpCase table",
         })?;
 
-        Ok(upcase_eq(table, left, right))
+        Ok(upcase_cmp(table, left, right))
     }
     pub(super) fn record_entry(&mut self, index: u64) -> Result<DirEntry> {
         let record_bytes = self.read_mft_record(index)?;
@@ -355,28 +347,32 @@ impl<R: ReadAt> NtfsVolume<R> {
     }
 }
 
-fn upcase_eq(table: &[u16], left: &str, right: &str) -> bool {
+fn upcase_cmp(table: &[u16], left: &str, right: &str) -> Ordering {
     let mut left = left.encode_utf16();
     let mut right = right.encode_utf16();
 
     loop {
         match (left.next(), right.next()) {
-            (None, None) => return true,
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
             (Some(left), Some(right)) => {
                 let left = table.get(left as usize).copied().unwrap_or(left);
                 let right = table.get(right as usize).copied().unwrap_or(right);
 
-                if left != right {
-                    return false;
+                match left.cmp(&right) {
+                    Ordering::Equal => continue,
+                    other => return other,
                 }
             }
-            _ => return false,
         }
     }
 }
 #[cfg(test)]
 mod tests {
-    use super::upcase_eq;
+    use std::cmp::Ordering;
+
+    use super::upcase_cmp;
 
     #[test]
     fn upcase_comparison_uses_table() {
@@ -388,7 +384,11 @@ mod tests {
 
         table[0x017F] = 'S' as u16;
 
-        assert!(upcase_eq(&table, "$UpCase", "$UPCA\u{017F}E"));
-        assert!(!upcase_eq(&table, "abc", "abd"));
+        assert_eq!(
+            upcase_cmp(&table, "$UpCase", "$UPCA\u{017F}E"),
+            Ordering::Equal
+        );
+        assert_eq!(upcase_cmp(&table, "abc", "abd"), Ordering::Less);
+        assert_eq!(upcase_cmp(&table, "abd", "abc"), Ordering::Greater);
     }
 }
