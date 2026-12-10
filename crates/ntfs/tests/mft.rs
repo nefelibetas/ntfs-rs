@@ -130,6 +130,21 @@ fn opens_system_volume_and_reads_mft() {
     assert!(boot.len() >= 512);
     assert_eq!(&boot[3..11], b"NTFS    ");
 
+    let boot_by_path = ntfs
+        .read_named_stream("$Boot", "")
+        .expect("按路径读取 $Boot 数据流失败");
+    assert_eq!(boot_by_path, boot);
+
+    let boot_following = ntfs
+        .read_file_following("$Boot", 0)
+        .expect("按跟随语义读取 $Boot 失败");
+    assert_eq!(boot_following, boot);
+
+    let boot_stream_by_path = ntfs
+        .open_named_data_stream_path("$Boot", "")
+        .expect("按路径打开 $Boot 数据流失败");
+    assert_eq!(boot_stream_by_path.size(), 8192);
+
     let info = ntfs.file_info(&boot_entry).expect("读取 $Boot 元数据失败");
     assert!(!info.is_directory);
     assert!(info.standard.is_some());

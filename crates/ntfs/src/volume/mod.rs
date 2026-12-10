@@ -365,6 +365,12 @@ impl<R: ReadAt> NtfsVolume<R> {
         self.read_entry_stream_all(&entry, EMPTY_NAME)
     }
 
+    /// 读取整个文件，并跟随相对/同卷绝对符号链接。
+    pub fn read_file_following(&mut self, path: &str, max_depth: usize) -> Result<Vec<u8>> {
+        let entry = self.lookup_following(path, max_depth)?;
+        self.read_entry_stream_all(&entry, EMPTY_NAME)
+    }
+
     /// 读取文件无名 `$DATA` 流的一段，返回实际读取的字节数。
     pub fn read_file_range(
         &mut self,

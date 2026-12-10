@@ -19,6 +19,12 @@ impl<R: ReadAt> NtfsVolume<R> {
         self.open_data_stream_bytes(reference, EMPTY_NAME)
     }
 
+    /// 按路径解析无名 `$DATA` 流。
+    pub fn open_data_stream_path(&mut self, path: &str) -> Result<DataStream> {
+        let entry = self.lookup(path)?;
+        self.open_data_stream(&entry)
+    }
+
     /// 解析指定命名 `$DATA` 流并返回可重复读取的句柄。
     pub fn open_named_data_stream(&mut self, entry: &DirEntry, name: &str) -> Result<DataStream> {
         self.open_named_data_stream_at(entry.file_reference, name)
@@ -36,6 +42,27 @@ impl<R: ReadAt> NtfsVolume<R> {
             .collect();
 
         self.open_data_stream_bytes(reference, &encoded)
+    }
+
+    /// 按路径解析指定命名 `$DATA` 流。
+    pub fn open_named_data_stream_path(
+        &mut self,
+        path: &str,
+        name: &str,
+    ) -> Result<DataStream> {
+        let entry = self.lookup(path)?;
+        self.open_named_data_stream(&entry, name)
+    }
+
+    /// 按路径读取指定命名 `$DATA` 流；`name` 为空表示无名流。
+    pub fn read_named_stream(&mut self, path: &str, name: &str) -> Result<Vec<u8>> {
+        let entry = self.lookup(path)?;
+        let encoded: Vec<u8> = name
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+
+        self.read_entry_stream_all(&entry, &encoded)
     }
 
     fn open_data_stream_bytes(
