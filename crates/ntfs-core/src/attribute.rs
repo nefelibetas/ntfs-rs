@@ -11,6 +11,7 @@ pub const ATTRIBUTE_DATA: u32 = 0x80;
 pub const ATTRIBUTE_INDEX_ROOT: u32 = 0x90;
 pub const ATTRIBUTE_INDEX_ALLOCATION: u32 = 0xA0;
 pub const ATTRIBUTE_BITMAP: u32 = 0xB0;
+pub const ATTRIBUTE_REPARSE_POINT: u32 = 0xC0;
 pub const ATTRIBUTE_END: u32 = 0xFFFF_FFFF;
 
 const COMMON_HEADER_SIZE: usize = 0x10;

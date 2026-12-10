@@ -100,6 +100,7 @@ fn opens_system_volume_and_reads_mft() {
     assert!(info.standard.is_some());
     assert_eq!(info.data_size, 8192);
     assert!(info.names.iter().any(|name| name.name == "$Boot"));
+    assert!(info.reparse.is_none());
 
     let streams = ntfs
         .list_data_streams(&boot_entry)

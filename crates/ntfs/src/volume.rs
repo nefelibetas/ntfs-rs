@@ -2,15 +2,15 @@ use std::collections::HashSet;
 
 use ntfs_core::{
     apply_fixup, Attribute, AttributeData, AttributeList, BootSector, FileName, FileReference,
-    IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, Runlist, StandardInformation,
-    UsnRecordIter, ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME,
-    ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT, ATTRIBUTE_STANDARD_INFORMATION,
-    BOOT_SECTOR_SIZE,
+    IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, ReparsePoint, Runlist,
+    StandardInformation, UsnRecordIter, ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA,
+    ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT,
+    ATTRIBUTE_REPARSE_POINT, ATTRIBUTE_STANDARD_INFORMATION, BOOT_SECTOR_SIZE,
 };
 use ntfs_win32::{NtfsVolumeData, RawVolume, UsnCursor, UsnReadOptions};
 
 use crate::error::{Error, Result};
-use crate::file::{DataStreamInfo, FileInfo, FileNameInfo};
+use crate::file::{DataStreamInfo, FileInfo, FileNameInfo, ReparsePointInfo};
 use crate::usn::{UsnBatch, UsnEvent};
 
 /// 防御异常索引头导致巨量分配。
@@ -409,6 +409,25 @@ impl<R: ReadAt> NtfsVolume<R> {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let reparse = self
+            .resolve_attributes(
+                &record,
+                entry.file_reference.record_number,
+                ATTRIBUTE_REPARSE_POINT,
+                &[EMPTY_NAME],
+            )?
+            .into_iter()
+            .find_map(|attribute| attribute.resident)
+            .map(|value| {
+                let reparse = ReparsePoint::parse(&value)?;
+
+                Ok::<_, Error>(ReparsePointInfo {
+                    tag: reparse.tag,
+                    data: reparse.data.to_vec(),
+                })
+            })
+            .transpose()?;
+
         let is_directory = record.header().is_directory();
 
         let (data_size, allocated_size) = if is_directory {
@@ -438,6 +457,7 @@ impl<R: ReadAt> NtfsVolume<R> {
             is_directory,
             standard,
             names,
+            reparse,
             data_size,
             allocated_size,
         })

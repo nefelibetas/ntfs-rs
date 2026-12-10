@@ -20,6 +20,7 @@ mod filename;
 mod fixup;
 mod index;
 mod record;
+mod reparse;
 mod runlist;
 mod usn;
 mod util;
@@ -27,8 +28,8 @@ mod util;
 pub use attribute::{
     Attribute, AttributeData, AttributeHeader, AttributeIter, ATTRIBUTE_ATTRIBUTE_LIST,
     ATTRIBUTE_BITMAP, ATTRIBUTE_DATA, ATTRIBUTE_END, ATTRIBUTE_FILE_NAME,
-    ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT, ATTRIBUTE_STANDARD_INFORMATION,
-    ATTRIBUTE_VOLUME_INFORMATION,
+    ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT, ATTRIBUTE_REPARSE_POINT,
+    ATTRIBUTE_STANDARD_INFORMATION, ATTRIBUTE_VOLUME_INFORMATION,
 };
 pub use attribute_list::{
     AttributeList, AttributeListEntry, AttributeListIter, ATTRIBUTE_LIST_HEADER_SIZE,
@@ -41,5 +42,6 @@ pub use index::{
     IndexEntry, IndexEntryIter, IndexRoot, IndxBlock, INDEX_ENTRY_END, INDEX_ENTRY_NODE,
 };
 pub use record::{MftRecord, RecordHeader, FILE_RECORD_HEADER_SIZE};
+pub use reparse::{ReparsePoint, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
 pub use runlist::{DataRun, Runlist};
 pub use usn::{reason as usn_reason, FileId, UsnRecord, UsnRecordIter};

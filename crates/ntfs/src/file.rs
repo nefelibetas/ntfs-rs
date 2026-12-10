@@ -1,5 +1,12 @@
 use ntfs_core::{FileReference, Namespace, StandardInformation};
 
+/// 文件的重解析点信息。
+#[derive(Clone, Debug)]
+pub struct ReparsePointInfo {
+    pub tag: u32,
+    pub data: Vec<u8>,
+}
+
 /// 文件的元数据视图。
 #[derive(Clone, Debug)]
 pub struct FileInfo {
@@ -7,6 +14,7 @@ pub struct FileInfo {
     pub is_directory: bool,
     pub standard: Option<StandardInformation>,
     pub names: Vec<FileNameInfo>,
+    pub reparse: Option<ReparsePointInfo>,
     /// 无名 `$DATA` 流的大小；没有无名数据流时为 0。
     pub data_size: u64,
     pub allocated_size: u64,

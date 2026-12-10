@@ -3,7 +3,7 @@
 use ntfs::{DirEntry, Error, NtfsVolume, ReadAt};
 use ntfs_core::{
     BootSector, FileReference, Namespace, ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA,
-    ATTRIBUTE_LIST_HEADER_SIZE,
+    ATTRIBUTE_LIST_HEADER_SIZE, ATTRIBUTE_REPARSE_POINT,
 };
 
 const SECTOR_SIZE: usize = 512;
@@ -245,7 +245,16 @@ fn image() -> Vec<u8> {
     let list_attribute = resident_attribute(ATTRIBUTE_ATTRIBUTE_LIST, &[], &list_value, 10);
     let base_data = non_resident_data(1, 0, 0, 1, BASE_LCN as u8, 1024, 1024);
     let alt_data = resident_attribute(ATTRIBUTE_DATA, &alt_name, b"ADS!", 3);
-    let base_record = build_record(BASE_RECORD as u32, &[list_attribute, base_data, alt_data]);
+    let mut reparse_value = vec![0u8; 12];
+    put_u32(&mut reparse_value, 0, 0xA000_000C);
+    put_u16(&mut reparse_value, 4, 4);
+    reparse_value[8..12].copy_from_slice(&[1, 2, 3, 4]);
+    let reparse_attribute =
+        resident_attribute(ATTRIBUTE_REPARSE_POINT, &[], &reparse_value, 4);
+    let base_record = build_record(
+        BASE_RECORD as u32,
+        &[list_attribute, base_data, alt_data, reparse_attribute],
+    );
 
     let extension_data = non_resident_data(2, 1, 1, 1, EXT_LCN as u8, 1024, 1024);
     let extension_record = build_record(EXT_RECORD as u32, &[extension_data]);
@@ -303,4 +312,9 @@ fn reads_stream_across_attribute_list_extents() {
         .expect("读取命名数据流失败");
     assert_eq!(read, 4);
     assert_eq!(&alt, b"ADS!");
+
+    let info = volume.file_info(&entry).expect("读取文件信息失败");
+    let reparse = info.reparse.expect("应有重解析点");
+    assert_eq!(reparse.tag, 0xA000_000C);
+    assert_eq!(reparse.data, vec![1, 2, 3, 4]);
 }
