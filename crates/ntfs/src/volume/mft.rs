@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use ntfs_core::{
-    apply_fixup, AttributeData, AttributeList, BootSector, FileReference, MftRecord, Runlist,
+    apply_fixup, AttributeData, AttributeList, Bitmap, BootSector, FileReference, MftRecord, Runlist,
     ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA,
 };
 use ntfs_win32::NtfsVolumeData;
@@ -98,6 +98,54 @@ impl<R: ReadAt> NtfsVolume<R> {
         entries
     }
 
+    /// 判断删除记录的数据是否可能已被覆盖。
+    ///
+    /// 驻留流直接返回 `resident = true`；非驻留流按 `$Bitmap`
+    /// 统计分配簇中仍空闲和被重新分配的数量。
+    pub fn recovery_status(&mut self, reference: FileReference) -> Result<RecoveryStatus> {
+        let stream = self.open_data_stream_at(reference)?;
+
+        if stream.is_resident() {
+            return Ok(RecoveryStatus {
+                resident: true,
+                ..RecoveryStatus::default()
+            });
+        }
+
+        let runs = stream.runs().ok_or(Error::InconsistentGeometry {
+            field: "non-resident stream runs",
+        })?;
+        let bitmap_bytes = self.read_cluster_bitmap()?;
+        let bitmap = Bitmap::parse(&bitmap_bytes);
+        let mut status = RecoveryStatus::default();
+
+        for run in runs.runs() {
+            let Some(lcn) = run.lcn else {
+                continue;
+            };
+
+            status.allocated_clusters = status
+                .allocated_clusters
+                .checked_add(run.clusters)
+                .ok_or(Error::Overflow {
+                    context: "recovery allocated clusters",
+                })?;
+            let end = lcn.checked_add(run.clusters).ok_or(Error::Overflow {
+                context: "recovery cluster range",
+            })?;
+
+            for cluster in lcn..end {
+                if bitmap.is_used(cluster) {
+                    status.used_clusters += 1;
+                } else {
+                    status.free_clusters += 1;
+                }
+            }
+        }
+
+        Ok(status)
+    }
+
     /// 遍历指定范围内的 MFT 记录。
     ///
     /// `start` 和 `end` 会被限制在 `0..=mft_record_count()`。
@@ -143,6 +191,19 @@ impl<R: ReadAt> NtfsVolume<R> {
 pub struct RecoveryEntry {
     pub reference: FileReference,
     pub info: FileInfo,
+}
+
+/// 删除记录的数据占用状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryStatus {
+    /// 数据驻留在 MFT 记录内。
+    pub resident: bool,
+    /// 非驻留运行列表中的已分配簇数。
+    pub allocated_clusters: u64,
+    /// 仍空闲的簇数。
+    pub free_clusters: u64,
+    /// 已被其他数据占用的簇数。
+    pub used_clusters: u64,
 }
 
 /// 一条已读取并应用 fixup 的 MFT 记录。

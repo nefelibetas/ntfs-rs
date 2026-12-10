@@ -359,6 +359,12 @@ fn scans_deleted_record_and_reads_data() {
     assert_eq!(entry.info.names[0].name, "deleted.bin");
     assert_eq!(entry.info.data_size, b"deleted data".len() as u64);
 
+    let status = volume
+        .recovery_status(entry.reference)
+        .expect("计算删除记录簇占用失败");
+    assert!(status.resident);
+    assert_eq!(status.allocated_clusters, 0);
+
     let stream = volume
         .open_data_stream_at(entry.reference)
         .expect("打开删除记录数据流失败");

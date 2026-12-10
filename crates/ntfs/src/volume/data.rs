@@ -469,6 +469,19 @@ pub struct DataStream {
 }
 
 impl DataStream {
+    /// 流是否驻留在 MFT 记录中。
+    pub fn is_resident(&self) -> bool {
+        matches!(self.stream, ResolvedStream::Resident { .. })
+    }
+
+    /// 非驻留流的运行列表；驻留流返回 `None`。
+    pub fn runs(&self) -> Option<&Runlist> {
+        match &self.stream {
+            ResolvedStream::Resident { .. } => None,
+            ResolvedStream::NonResident { runs, .. } => Some(runs),
+        }
+    }
+
     /// 流的逻辑大小。
     pub fn size(&self) -> u64 {
         match &self.stream {

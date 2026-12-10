@@ -14,4 +14,5 @@ pub use ntfs_core::{Bitmap, FileReference, ReparseTarget};
 pub use usn::{UsnBatch, UsnEvent};
 pub use volume::{
     DataStream, DirEntry, MftIter, MftRecordBuffer, NtfsVolume, ReadAt, RecoveryEntry,
+    RecoveryStatus,
 };

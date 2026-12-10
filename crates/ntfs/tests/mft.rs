@@ -164,6 +164,13 @@ fn opens_system_volume_and_reads_mft() {
         .expect("按路径打开 $Boot 数据流失败");
     assert_eq!(boot_stream_by_path.size(), 8192);
 
+    let boot_status = ntfs
+        .recovery_status(boot_entry.file_reference)
+        .expect("计算 $Boot 簇占用失败");
+    assert!(!boot_status.resident);
+    assert!(boot_status.allocated_clusters > 0);
+    assert!(boot_status.used_clusters > 0);
+
     let info = ntfs.file_info(&boot_entry).expect("读取 $Boot 元数据失败");
     assert!(!info.is_directory);
     assert!(info.standard.is_some());
