@@ -11,7 +11,7 @@ use crate::file::FileInfo;
 
 use super::attributes::{attribute_lowest_vcn, ResolvedAttribute};
 use super::data::{read_stream, DataStream};
-use super::{NtfsVolume, ReadAt};
+use super::{NtfsVolume, ReadAt, EMPTY_NAME};
 
 impl<R: ReadAt> NtfsVolume<R> {
     /// 按记录号读取一条 MFT 记录，返回已经应用 fixup 的原始字节。
@@ -301,6 +301,47 @@ impl CarvedMftRecord {
     /// 解析雕刻记录。
     pub fn parse(&self) -> Result<MftRecord<'_>> {
         Ok(MftRecord::parse(&self.bytes)?)
+    }
+
+    fn reference(&self) -> FileReference {
+        FileReference {
+            record_number: self.record_number,
+            sequence_number: self.sequence_number,
+        }
+    }
+
+    /// 从雕刻字节直接解析文件信息。
+    pub fn file_info<R: ReadAt>(
+        &self,
+        volume: &mut NtfsVolume<R>,
+    ) -> Result<FileInfo> {
+        let record = self.parse()?;
+        volume.file_info_from_record(&record, self.reference())
+    }
+
+    /// 从雕刻字节直接打开无名 `$DATA` 流。
+    pub fn open_data_stream<R: ReadAt>(
+        &self,
+        volume: &mut NtfsVolume<R>,
+    ) -> Result<DataStream> {
+        let record = self.parse()?;
+        volume.open_data_stream_from_record(&record, self.reference(), EMPTY_NAME)
+    }
+
+    /// 从雕刻字节读取无名 `$DATA` 流全部内容。
+    pub fn read_data<R: ReadAt>(
+        &self,
+        volume: &mut NtfsVolume<R>,
+    ) -> Result<Vec<u8>> {
+        let stream = self.open_data_stream(volume)?;
+        let size = usize::try_from(stream.size()).map_err(|_| Error::Unsupported {
+            feature: "雕刻文件大小超出地址空间",
+        })?;
+        let mut data = vec![0u8; size];
+        let read = stream.read(volume, 0, &mut data)?;
+        data.truncate(read);
+
+        Ok(data)
     }
 }
 

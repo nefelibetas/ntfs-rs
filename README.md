@@ -1,0 +1,146 @@
+# ntfs-rs
+
+Windows 上的只读 NTFS 库，分为三层：
+
+| crate | 职责 |
+|---|---|
+| `ntfs-win32` | Win32 FFI：卷枚举、原始卷读取、USN 日志查询 |
+| `ntfs-core` | 纯字节解析：引导扇区、MFT、属性、索引、运行列表、压缩、USN、`$LogFile` 页面 |
+| `ntfs` | 组合层：打开卷、路径查找、目录枚举、文件/流读取、MFT 扫描、恢复候选 |
+
+## 快速开始
+
+```rust
+use ntfs::NtfsVolume;
+use ntfs_win32::volumes;
+
+let volume = volumes()?
+    .into_iter()
+    .find(|volume| volume.drive_letter() == Some('C'))
+    .expect("找不到 C 盘");
+
+let mut ntfs = NtfsVolume::open_volume(&volume)?;
+
+let entry = ntfs.lookup("Windows\\System32\\drivers\\etc\\hosts")?;
+let info = ntfs.file_info(&entry)?;
+let data = ntfs.read_file("Windows\\System32\\drivers\\etc\\hosts")?;
+```
+
+打开原始卷通常需要管理员权限；没有权限时返回 `AccessDenied`。
+
+## 镜像
+
+实现 `ntfs::ReadAt` 后可以直接打开磁盘镜像：
+
+```rust
+use ntfs::{NtfsVolume, ReadAt};
+
+struct Image(Vec<u8>);
+
+impl ReadAt for Image {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> ntfs::Result<()> {
+        let start = offset as usize;
+        let end = start + buf.len();
+        buf.copy_from_slice(&self.0[start..end]);
+        Ok(())
+    }
+}
+
+let mut ntfs = NtfsVolume::open_reader(image)?;
+```
+
+## 目录与数据流
+
+```rust
+let entries = ntfs.list_directory_path("Windows")?;
+let info = ntfs.file_info_at(entry.file_reference)?;
+let streams = ntfs.list_data_streams_at(entry.file_reference)?;
+
+let mut stream = ntfs.open_data_stream_at(entry.file_reference)?;
+let mut header = [0u8; 16];
+stream.read(&mut ntfs, 0, &mut header)?;
+
+let ads = ntfs.read_named_stream("file.txt", "stream")?;
+```
+
+路径查找使用 `$I30` B-tree 定向查找；`lookup_following(path, max_depth)` 支持相对符号链接和同卷绝对目标。
+
+## MFT 扫描与恢复
+
+```rust
+assert!(ntfs.mft_record_count() > 0);
+
+for buffer in ntfs.iter_mft_range(0, 16) {
+    let buffer = buffer?;
+    let record = buffer.parse()?;
+    println!("{} in_use={}", buffer.index(), record.header().is_in_use());
+}
+
+for candidate in ntfs.scan_deleted_intact() {
+    let name = candidate.entry.primary_name().unwrap_or("<unknown>");
+    let status = candidate.status;
+    let data = ntfs.read_recovery(&candidate.entry)?;
+    println!("{name}: {:?}, {} bytes", status, data.len());
+}
+```
+
+恢复相关能力：
+
+- `scan_deleted` / `scan_deleted_with_status` / `scan_deleted_intact`
+- `recovery_status`：用 `$Bitmap` 判断数据簇是否已被重新占用
+- `read_recovery` / `open_recovery_stream`
+- `read_mft_record_raw` / `scan_mft_raw`
+- `read_raw_at` / `scan_raw_magic`
+- `scan_raw_file_records` / `scan_raw_index_blocks`
+- `carve_file_records`：从原始卷雕刻 `FILE` 记录
+- `CarvedMftRecord::file_info` / `open_data_stream` / `read_data`
+
+`$MFT` 记录 0 解析失败时会回退到 `$MFTMirr`。
+
+## USN
+
+```rust
+use ntfs_win32::UsnReadOptions;
+
+let journal = ntfs.usn_journal()?;
+let batch = ntfs.scan_usn_collect(Some(journal.first_usn), UsnReadOptions::default())?;
+
+for event in batch.events {
+    if let Ok(path) = ntfs.resolve_usn_path(&event) {
+        println!("{path}");
+    }
+}
+```
+
+事件可以通过 `usn_event_info` / `usn_event_recovery_status` 映射到当前 MFT 记录和恢复状态。
+
+## `$LogFile`
+
+`scan_log_pages` 读取 4 KiB 页面并识别 `RSTR`/`RCRD`；`ntfs-core` 提供：
+
+```rust
+use ntfs_core::{parse_page_records, RecordPage, RestartPage};
+
+let restart = RestartPage::parse(restart_page)?;
+let record_page = RecordPage::parse(record_page)?;
+let records = parse_page_records(record_page_bytes, &record_page, &restart.area)?;
+```
+
+目前只解析页面头、重启区、记录页和日志记录头，不做 redo/undo 重放。
+
+## 设计约束
+
+- 只读：没有创建、删除、重命名、写数据或日志重放。
+- 不缓存 MFT 记录或索引块；每次查询读取卷的当前状态。需要缓存时在调用方的 `ReadAt` 实现或应用层处理。
+- `$UpCase` 表是唯一懒加载的不可变数据。
+- 不支持 EFS 解密、WOF/去重/云文件重解析点、跨卷重解析目标。
+- 原始卷访问通常需要管理员权限；恢复时应避免向目标卷写入。
+
+## 验证
+
+```text
+cargo test -p ntfs-core -p ntfs
+cargo clippy -p ntfs-core -p ntfs --all-targets -- -D warnings
+```
+
+真实卷集成测试使用系统盘，没有管理员权限时会跳过。

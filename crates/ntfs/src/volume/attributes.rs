@@ -61,8 +61,17 @@ impl<R: ReadAt> NtfsVolume<R> {
         let record = MftRecord::parse(&record_bytes)?;
         self.validate_sequence(&record, reference)?;
 
+        self.file_info_from_record(&record, reference)
+    }
+
+    /// 从已经解析的记录读取文件元数据。
+    pub(super) fn file_info_from_record(
+        &mut self,
+        record: &MftRecord<'_>,
+        reference: FileReference,
+    ) -> Result<FileInfo> {
         let attributes = self.resolve_attributes_matching(
-            &record,
+            record,
             reference.record_number,
             |kind, name| {
                 name.is_empty()

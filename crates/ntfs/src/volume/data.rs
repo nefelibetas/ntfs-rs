@@ -106,10 +106,20 @@ impl<R: ReadAt> NtfsVolume<R> {
     ) -> Result<DataStream> {
         let record_bytes = self.read_mft_record(reference.record_number)?;
         let record = MftRecord::parse(&record_bytes)?;
-        self.validate_reference(&record, reference)?;
+
+        self.open_data_stream_from_record(&record, reference, name)
+    }
+
+    pub(super) fn open_data_stream_from_record(
+        &mut self,
+        record: &MftRecord<'_>,
+        reference: FileReference,
+        name: &[u8],
+    ) -> Result<DataStream> {
+        self.validate_reference(record, reference)?;
 
         let stream = self.resolve_stream(
-            &record,
+            record,
             reference.record_number,
             ATTRIBUTE_DATA,
             &[name],

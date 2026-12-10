@@ -681,4 +681,24 @@ fn scans_raw_magic() {
         .find(|record| record.record_number == DELETED_RECORD)
         .expect("没有雕刻出删除记录");
     assert!(!deleted.is_in_use);
+
+    let info = deleted
+        .file_info(&mut volume)
+        .expect("解析雕刻删除记录信息失败");
+    assert_eq!(info.data_size, b"deleted data".len() as u64);
+
+    let data = deleted
+        .read_data(&mut volume)
+        .expect("读取雕刻删除记录失败");
+    assert_eq!(data, b"deleted data");
+
+    let nonresident = carved
+        .iter()
+        .find(|record| record.record_number == DELETED_NONRESIDENT_RECORD)
+        .expect("没有雕刻出非驻留删除记录");
+    let data = nonresident
+        .read_data(&mut volume)
+        .expect("读取雕刻非驻留删除记录失败");
+    assert_eq!(data.len(), DELETED_DATA_SIZE as usize);
+    assert!(data.iter().all(|byte| *byte == 0xAB));
 }
