@@ -138,10 +138,11 @@ impl<R: ReadAt> NtfsVolume<R> {
         }
 
         let mut current = 5u64;
+        let mut expected_sequence = None;
 
         for (index, component) in components.iter().enumerate() {
             let entry = self
-                .find_directory_entry(current, component)?
+                .find_directory_entry(current, expected_sequence, component)?
                 .ok_or_else(|| Error::PathNotFound {
                     path: path.to_string(),
                 })?;
@@ -156,16 +157,8 @@ impl<R: ReadAt> NtfsVolume<R> {
                 });
             }
 
-            let child_bytes = self.read_mft_record(entry.file_reference.record_number)?;
-            let child = MftRecord::parse(&child_bytes)?;
-
-            if child.header().sequence_number != entry.file_reference.sequence_number {
-                return Err(Error::StaleReference {
-                    record_number: entry.file_reference.record_number,
-                });
-            }
-
             current = entry.file_reference.record_number;
+            expected_sequence = Some(entry.file_reference.sequence_number);
         }
 
         Err(Error::InvalidPath {

@@ -15,6 +15,9 @@ use super::{DirEntry, NtfsVolume, ReadAt};
 /// 防御异常索引头导致巨量分配。
 const MAX_INDEX_BLOCK_SIZE: usize = 16 * 1024 * 1024;
 
+/// 索引块小于簇大小时，INDX 子节点 VCN 以 512 字节为单位。
+const FALLBACK_VCN_UNIT: u64 = 512;
+
 /// `$I30` 的 UTF-16LE 字节。
 const I30_NAME: &[u8] = &[0x24, 0x00, 0x49, 0x00, 0x33, 0x00, 0x30, 0x00];
 
@@ -33,10 +36,15 @@ impl<R: ReadAt> NtfsVolume<R> {
     /// 目录索引可能由驻留的 `$INDEX_ROOT` 和非驻留的 `$INDEX_ALLOCATION`
     /// 共同组成；这里会遍历所有可达的 INDX 块，并合并属性列表里的扩展记录。
     pub fn list_directory(&mut self, index: u64) -> Result<Vec<DirEntry>> {
-        let (root_value, index_allocation) = self.index_layout(index)?;
+        let (root_value, index_allocation) = self.index_layout(index, None)?;
         let index_root = IndexRoot::parse(&root_value)?;
         let block_size = index_root.index_block_size as usize;
         let bytes_per_cluster = self.boot.bytes_per_cluster as u64;
+        let vcn_unit = if bytes_per_cluster <= block_size as u64 {
+            bytes_per_cluster
+        } else {
+            FALLBACK_VCN_UNIT
+        };
         let bytes_per_sector = self.boot.bytes_per_sector as usize;
 
         let mut entries = Vec::new();
@@ -56,6 +64,7 @@ impl<R: ReadAt> NtfsVolume<R> {
             let block = self.read_index_block(
                 runs,
                 vcn,
+                vcn_unit,
                 block_size,
                 bytes_per_cluster,
                 bytes_per_sector,
@@ -74,12 +83,18 @@ impl<R: ReadAt> NtfsVolume<R> {
     pub(super) fn find_directory_entry(
         &mut self,
         index: u64,
+        expected_sequence: Option<u16>,
         name: &str,
     ) -> Result<Option<DirEntry>> {
-        let (root_value, index_allocation) = self.index_layout(index)?;
+        let (root_value, index_allocation) = self.index_layout(index, expected_sequence)?;
         let index_root = IndexRoot::parse(&root_value)?;
         let block_size = index_root.index_block_size as usize;
         let bytes_per_cluster = self.boot.bytes_per_cluster as u64;
+        let vcn_unit = if bytes_per_cluster <= block_size as u64 {
+            bytes_per_cluster
+        } else {
+            FALLBACK_VCN_UNIT
+        };
         let bytes_per_sector = self.boot.bytes_per_sector as usize;
 
         let mut next = match self.search_index_node(index_root.entries(), name)? {
@@ -104,6 +119,7 @@ impl<R: ReadAt> NtfsVolume<R> {
             let block = self.read_index_block(
                 runs,
                 vcn,
+                vcn_unit,
                 block_size,
                 bytes_per_cluster,
                 bytes_per_sector,
@@ -122,9 +138,21 @@ impl<R: ReadAt> NtfsVolume<R> {
     }
 
     /// 读取目录的 `$INDEX_ROOT` 值和可选的 `$INDEX_ALLOCATION` 运行列表。
-    fn index_layout(&mut self, index: u64) -> Result<(Vec<u8>, Option<Runlist>)> {
+    fn index_layout(
+        &mut self,
+        index: u64,
+        expected_sequence: Option<u16>,
+    ) -> Result<(Vec<u8>, Option<Runlist>)> {
         let record_bytes = self.read_mft_record(index)?;
         let record = MftRecord::parse(&record_bytes)?;
+
+        if let Some(expected) = expected_sequence
+            && record.header().sequence_number != expected
+        {
+            return Err(Error::StaleReference {
+                record_number: index,
+            });
+        }
 
         if !record.header().is_directory() {
             return Err(Error::Unsupported {
@@ -172,6 +200,7 @@ impl<R: ReadAt> NtfsVolume<R> {
         &mut self,
         runs: &Runlist,
         vcn: u64,
+        vcn_unit: u64,
         block_size: usize,
         bytes_per_cluster: u64,
         bytes_per_sector: usize,
@@ -183,7 +212,7 @@ impl<R: ReadAt> NtfsVolume<R> {
         }
 
         let offset = vcn
-            .checked_mul(bytes_per_cluster)
+            .checked_mul(vcn_unit)
             .ok_or(Error::Overflow {
                 context: "INDEX block offset",
             })?;
