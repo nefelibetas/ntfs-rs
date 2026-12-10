@@ -95,6 +95,26 @@ fn opens_system_volume_and_reads_mft() {
     assert!(boot.len() >= 512);
     assert_eq!(&boot[3..11], b"NTFS    ");
 
+    let info = ntfs.file_info(&boot_entry).expect("读取 $Boot 元数据失败");
+    assert!(!info.is_directory);
+    assert!(info.standard.is_some());
+    assert_eq!(info.data_size, 8192);
+    assert!(info.names.iter().any(|name| name.name == "$Boot"));
+
+    let streams = ntfs
+        .list_data_streams(&boot_entry)
+        .expect("列出 $Boot 数据流失败");
+    assert!(streams
+        .iter()
+        .any(|stream| stream.name.is_empty() && stream.size == 8192));
+
+    let mut named = [0u8; 8];
+    let read = ntfs
+        .read_named_stream_range(&boot_entry, "", 3, &mut named)
+        .expect("读取无名数据流失败");
+    assert_eq!(read, 8);
+    assert_eq!(&named, b"NTFS    ");
+
     let windows = ntfs.lookup("windows").expect("大小写不敏感查找失败");
     assert!(windows.is_directory());
 

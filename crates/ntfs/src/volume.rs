@@ -1,14 +1,16 @@
 use std::collections::HashSet;
 
 use ntfs_core::{
-    apply_fixup, Attribute, AttributeData, AttributeList, BootSector, FileReference,
-    IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, Runlist, UsnRecordIter,
-    ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME, ATTRIBUTE_INDEX_ALLOCATION,
-    ATTRIBUTE_INDEX_ROOT, BOOT_SECTOR_SIZE,
+    apply_fixup, Attribute, AttributeData, AttributeList, BootSector, FileName, FileReference,
+    IndexEntryIter, IndexRoot, IndxBlock, MftRecord, Namespace, Runlist, StandardInformation,
+    UsnRecordIter, ATTRIBUTE_ATTRIBUTE_LIST, ATTRIBUTE_DATA, ATTRIBUTE_FILE_NAME,
+    ATTRIBUTE_INDEX_ALLOCATION, ATTRIBUTE_INDEX_ROOT, ATTRIBUTE_STANDARD_INFORMATION,
+    BOOT_SECTOR_SIZE,
 };
 use ntfs_win32::{NtfsVolumeData, RawVolume, UsnCursor, UsnReadOptions};
 
 use crate::error::{Error, Result};
+use crate::file::{DataStreamInfo, FileInfo, FileNameInfo};
 use crate::usn::{UsnBatch, UsnEvent};
 
 /// 防御异常索引头导致巨量分配。
@@ -366,6 +368,149 @@ impl<R: ReadAt> NtfsVolume<R> {
         self.read_entry_data(entry, offset, buf)
     }
 
+    /// 读取文件元数据：标准信息、所有 `$FILE_NAME`、无名数据流大小。
+    pub fn file_info(&mut self, entry: &DirEntry) -> Result<FileInfo> {
+        let record_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+        let record = MftRecord::parse(&record_bytes)?;
+        self.validate_sequence(&record, entry)?;
+
+        let standard = self
+            .resolve_attributes(
+                &record,
+                entry.file_reference.record_number,
+                ATTRIBUTE_STANDARD_INFORMATION,
+                &[EMPTY_NAME],
+            )?
+            .into_iter()
+            .find_map(|attribute| attribute.resident)
+            .map(|value| StandardInformation::parse(&value))
+            .transpose()?;
+
+        let names = self
+            .resolve_attributes(
+                &record,
+                entry.file_reference.record_number,
+                ATTRIBUTE_FILE_NAME,
+                &[EMPTY_NAME],
+            )?
+            .into_iter()
+            .filter_map(|attribute| attribute.resident)
+            .map(|value| {
+                let file_name = FileName::parse(&value)?;
+
+                Ok(FileNameInfo {
+                    name: file_name.name_lossy(),
+                    parent: file_name.parent,
+                    namespace: file_name.namespace,
+                    real_size: file_name.real_size,
+                    allocated_size: file_name.allocated_size,
+                    flags: file_name.flags,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let is_directory = record.header().is_directory();
+
+        let (data_size, allocated_size) = if is_directory {
+            (0, 0)
+        } else {
+            match self.resolve_stream(
+                &record,
+                entry.file_reference.record_number,
+                ATTRIBUTE_DATA,
+                &[EMPTY_NAME],
+            ) {
+                Ok(ResolvedStream::Resident { value, .. }) => {
+                    (value.len() as u64, value.len() as u64)
+                }
+                Ok(ResolvedStream::NonResident {
+                    data_size,
+                    allocated_size,
+                    ..
+                }) => (data_size, allocated_size),
+                Err(Error::AttributeNotFound { .. }) => (0, 0),
+                Err(error) => return Err(error),
+            }
+        };
+
+        Ok(FileInfo {
+            file_reference: entry.file_reference,
+            is_directory,
+            standard,
+            names,
+            data_size,
+            allocated_size,
+        })
+    }
+
+    /// 列出文件的所有有名/无名 `$DATA` 流。
+    pub fn list_data_streams(&mut self, entry: &DirEntry) -> Result<Vec<DataStreamInfo>> {
+        let record_bytes = self.read_mft_record(entry.file_reference.record_number)?;
+        let record = MftRecord::parse(&record_bytes)?;
+        self.validate_sequence(&record, entry)?;
+
+        let attributes = self.resolve_attributes_all(
+            &record,
+            entry.file_reference.record_number,
+            ATTRIBUTE_DATA,
+        )?;
+
+        let mut groups: Vec<(String, Vec<ResolvedAttribute>)> = Vec::new();
+
+        for attribute in attributes {
+            let position = groups
+                .iter()
+                .position(|(name, _)| name == &attribute.name);
+
+            if let Some(index) = position {
+                groups[index].1.push(attribute);
+            } else {
+                groups.push((attribute.name.clone(), vec![attribute]));
+            }
+        }
+
+        let mut streams = Vec::new();
+
+        for (name, attributes) in groups {
+            let stream = resolve_stream_attributes(attributes)?;
+            let (size, allocated_size) = match stream {
+                ResolvedStream::Resident { value, .. } => {
+                    (value.len() as u64, value.len() as u64)
+                }
+                ResolvedStream::NonResident {
+                    data_size,
+                    allocated_size,
+                    ..
+                } => (data_size, allocated_size),
+            };
+
+            streams.push(DataStreamInfo {
+                name,
+                size,
+                allocated_size,
+            });
+        }
+
+        streams.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(streams)
+    }
+
+    /// 读取指定数据流的一段；`name` 为空表示无名流。
+    pub fn read_named_stream_range(
+        &mut self,
+        entry: &DirEntry,
+        name: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        let encoded: Vec<u8> = name
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+
+        self.read_entry_data_named(entry, &encoded, offset, buf)
+    }
+
     /// 用 USN 事件里的父引用和名称解析当前路径。
     ///
     /// 删除/重命名后父目录可能已变化，解析失败时返回错误。
@@ -475,13 +620,37 @@ impl<R: ReadAt> NtfsVolume<R> {
         type_code: u32,
         names: &[&[u8]],
     ) -> Result<Vec<ResolvedAttribute>> {
+        self.resolve_attributes_with(record, record_number, type_code, |name| {
+            name_matches(name, names)
+        })
+    }
+
+    fn resolve_attributes_all(
+        &mut self,
+        record: &MftRecord<'_>,
+        record_number: u64,
+        type_code: u32,
+    ) -> Result<Vec<ResolvedAttribute>> {
+        self.resolve_attributes_with(record, record_number, type_code, |_| true)
+    }
+
+    fn resolve_attributes_with<F>(
+        &mut self,
+        record: &MftRecord<'_>,
+        record_number: u64,
+        type_code: u32,
+        matches_name: F,
+    ) -> Result<Vec<ResolvedAttribute>>
+    where
+        F: Fn(&[u8]) -> bool,
+    {
         let mut resolved = Vec::new();
 
         for attribute in record.attributes() {
             let attribute = attribute?;
 
             if attribute.header().type_code == type_code
-                && name_matches(attribute.name_bytes(), names)
+                && matches_name(attribute.name_bytes())
             {
                 resolved.push(ResolvedAttribute::from_attribute(&attribute)?);
             }
@@ -510,7 +679,7 @@ impl<R: ReadAt> NtfsVolume<R> {
         for entry in list.entries() {
             let entry = entry?;
 
-            if entry.type_code != type_code || !name_matches(entry.name, names) {
+            if entry.type_code != type_code || !matches_name(entry.name) {
                 continue;
             }
 
@@ -542,7 +711,7 @@ impl<R: ReadAt> NtfsVolume<R> {
 
                 if attribute.header().type_code == entry.type_code
                     && attribute.header().attribute_id == entry.attribute_id
-                    && name_matches(attribute.name_bytes(), names)
+                    && matches_name(attribute.name_bytes())
                     && attribute_lowest_vcn(&attribute) == entry.lowest_vcn
                 {
                     resolved.push(ResolvedAttribute::from_attribute(&attribute)?);
@@ -569,38 +738,7 @@ impl<R: ReadAt> NtfsVolume<R> {
         names: &[&[u8]],
     ) -> Result<ResolvedStream> {
         let attributes = self.resolve_attributes(record, record_number, type_code, names)?;
-
-        if attributes.is_empty() {
-            return Err(Error::AttributeNotFound { name: "属性流" });
-        }
-
-        if attributes
-            .iter()
-            .any(|attribute| attribute.resident.is_some())
-        {
-            if attributes.len() != 1 {
-                return Err(Error::InconsistentGeometry {
-                    field: "resident attribute extents",
-                });
-            }
-
-            let attribute = attributes
-                .into_iter()
-                .next()
-                .ok_or(Error::InconsistentGeometry {
-                    field: "resident attribute",
-                })?;
-            let value = attribute.resident.ok_or(Error::InconsistentGeometry {
-                field: "resident attribute value",
-            })?;
-
-            return Ok(ResolvedStream::Resident {
-                value,
-                flags: attribute.flags,
-            });
-        }
-
-        merge_non_resident(attributes)
+        resolve_stream_attributes(attributes)
     }
 
     fn names_equal(&mut self, left: &str, right: &str) -> Result<bool> {
@@ -688,12 +826,18 @@ impl<R: ReadAt> NtfsVolume<R> {
         })
     }
 
-    fn validate_reference(&self, record: &MftRecord<'_>, entry: &DirEntry) -> Result<()> {
+    fn validate_sequence(&self, record: &MftRecord<'_>, entry: &DirEntry) -> Result<()> {
         if record.header().sequence_number != entry.file_reference.sequence_number {
             return Err(Error::StaleReference {
                 record_number: entry.file_reference.record_number,
             });
         }
+
+        Ok(())
+    }
+
+    fn validate_reference(&self, record: &MftRecord<'_>, entry: &DirEntry) -> Result<()> {
+        self.validate_sequence(record, entry)?;
 
         if record.header().is_directory() {
             return Err(Error::Unsupported {
@@ -710,6 +854,16 @@ impl<R: ReadAt> NtfsVolume<R> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize> {
+        self.read_entry_data_named(entry, EMPTY_NAME, offset, buf)
+    }
+
+    fn read_entry_data_named(
+        &mut self,
+        entry: &DirEntry,
+        name: &[u8],
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
         let record_bytes = self.read_mft_record(entry.file_reference.record_number)?;
         let record = MftRecord::parse(&record_bytes)?;
         self.validate_reference(&record, entry)?;
@@ -718,7 +872,7 @@ impl<R: ReadAt> NtfsVolume<R> {
             &record,
             entry.file_reference.record_number,
             ATTRIBUTE_DATA,
-            &[EMPTY_NAME],
+            &[name],
         )?;
 
         let flags = match &stream {
@@ -1014,6 +1168,7 @@ fn validate_geometry(geometry: &NtfsVolumeData, boot: &BootSector) -> Result<()>
 }
 
 struct ResolvedAttribute {
+    name: String,
     lowest_vcn: u64,
     flags: u16,
     data: AttributeData,
@@ -1023,6 +1178,7 @@ struct ResolvedAttribute {
 
 impl ResolvedAttribute {
     fn from_attribute(attribute: &Attribute<'_>) -> Result<Self> {
+        let name = attribute.name_lossy();
         let data = attribute.header().data;
         let flags = attribute.header().flags;
 
@@ -1033,6 +1189,7 @@ impl ResolvedAttribute {
                 })?;
 
                 Ok(Self {
+                    name,
                     lowest_vcn: 0,
                     flags,
                     data,
@@ -1046,6 +1203,7 @@ impl ResolvedAttribute {
                 })?;
 
                 Ok(Self {
+                    name,
                     lowest_vcn: lowest_vcn as u64,
                     flags,
                     data,
@@ -1057,6 +1215,40 @@ impl ResolvedAttribute {
     }
 }
 
+fn resolve_stream_attributes(attributes: Vec<ResolvedAttribute>) -> Result<ResolvedStream> {
+    if attributes.is_empty() {
+        return Err(Error::AttributeNotFound { name: "属性流" });
+    }
+
+    if attributes
+        .iter()
+        .any(|attribute| attribute.resident.is_some())
+    {
+        if attributes.len() != 1 {
+            return Err(Error::InconsistentGeometry {
+                field: "resident attribute extents",
+            });
+        }
+
+        let attribute = attributes
+            .into_iter()
+            .next()
+            .ok_or(Error::InconsistentGeometry {
+                field: "resident attribute",
+            })?;
+        let value = attribute.resident.ok_or(Error::InconsistentGeometry {
+            field: "resident attribute value",
+        })?;
+
+        return Ok(ResolvedStream::Resident {
+            value,
+            flags: attribute.flags,
+        });
+    }
+
+    merge_non_resident(attributes)
+}
+
 enum ResolvedStream {
     Resident {
         value: Vec<u8>,
@@ -1065,6 +1257,7 @@ enum ResolvedStream {
     NonResident {
         runs: Runlist,
         data_size: u64,
+        allocated_size: u64,
         initialized_size: u64,
         flags: u16,
     },
@@ -1085,12 +1278,13 @@ fn merge_non_resident(mut attributes: Vec<ResolvedAttribute>) -> Result<Resolved
         });
     }
 
-    let (data_size, initialized_size) = match first.data {
+    let (data_size, allocated_size, initialized_size) = match first.data {
         AttributeData::NonResident {
             data_size,
+            allocated_size,
             initialized_size,
             ..
-        } => (data_size, initialized_size),
+        } => (data_size, allocated_size, initialized_size),
         _ => {
             return Err(Error::InconsistentGeometry {
                 field: "attribute extent type",
@@ -1118,6 +1312,7 @@ fn merge_non_resident(mut attributes: Vec<ResolvedAttribute>) -> Result<Resolved
     Ok(ResolvedStream::NonResident {
         runs,
         data_size,
+        allocated_size,
         initialized_size,
         flags,
     })

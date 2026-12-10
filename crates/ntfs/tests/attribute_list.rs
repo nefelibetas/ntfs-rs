@@ -133,11 +133,27 @@ fn list_entry(
     record_number: u64,
     attribute_id: u16,
 ) -> Vec<u8> {
-    let length = ATTRIBUTE_LIST_HEADER_SIZE.next_multiple_of(8);
+    list_entry_named(type_code, &[], lowest_vcn, record_number, attribute_id)
+}
+
+fn list_entry_named(
+    type_code: u32,
+    name: &[u8],
+    lowest_vcn: u64,
+    record_number: u64,
+    attribute_id: u16,
+) -> Vec<u8> {
+    let length = (ATTRIBUTE_LIST_HEADER_SIZE + name.len()).next_multiple_of(8);
     let mut entry = vec![0u8; length];
 
     put_u32(&mut entry, 0x00, type_code);
     put_u16(&mut entry, 0x04, length as u16);
+    entry[0x06] = (name.len() / 2) as u8;
+    entry[0x07] = if name.is_empty() {
+        0
+    } else {
+        ATTRIBUTE_LIST_HEADER_SIZE as u8
+    };
     put_u64(&mut entry, 0x08, lowest_vcn);
     put_u64(
         &mut entry,
@@ -149,6 +165,11 @@ fn list_entry(
         .to_raw(),
     );
     put_u16(&mut entry, 0x18, attribute_id);
+
+    if !name.is_empty() {
+        entry[ATTRIBUTE_LIST_HEADER_SIZE..ATTRIBUTE_LIST_HEADER_SIZE + name.len()]
+            .copy_from_slice(name);
+    }
 
     entry
 }
@@ -211,14 +232,20 @@ fn image() -> Vec<u8> {
         )],
     );
 
+    let alt_name: Vec<u8> = "alt"
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
     let list_value = [
         list_entry(ATTRIBUTE_DATA, 0, BASE_RECORD, 1),
         list_entry(ATTRIBUTE_DATA, 1, EXT_RECORD, 2),
+        list_entry_named(ATTRIBUTE_DATA, &alt_name, 0, BASE_RECORD, 3),
     ]
     .concat();
     let list_attribute = resident_attribute(ATTRIBUTE_ATTRIBUTE_LIST, &[], &list_value, 10);
     let base_data = non_resident_data(1, 0, 0, 1, BASE_LCN as u8, 1024, 1024);
-    let base_record = build_record(BASE_RECORD as u32, &[list_attribute, base_data]);
+    let alt_data = resident_attribute(ATTRIBUTE_DATA, &alt_name, b"ADS!", 3);
+    let base_record = build_record(BASE_RECORD as u32, &[list_attribute, base_data, alt_data]);
 
     let extension_data = non_resident_data(2, 1, 1, 1, EXT_LCN as u8, 1024, 1024);
     let extension_record = build_record(EXT_RECORD as u32, &[extension_data]);
@@ -260,4 +287,20 @@ fn reads_stream_across_attribute_list_extents() {
         .read_file_range(&entry, 1024, &mut beyond)
         .expect("读取 EOF 失败");
     assert_eq!(read, 0);
+
+    let streams = volume
+        .list_data_streams(&entry)
+        .expect("列出数据流失败");
+    assert_eq!(streams.len(), 2);
+    assert_eq!(streams[0].name, "");
+    assert_eq!(streams[0].size, 1024);
+    assert_eq!(streams[1].name, "alt");
+    assert_eq!(streams[1].size, 4);
+
+    let mut alt = [0u8; 4];
+    let read = volume
+        .read_named_stream_range(&entry, "alt", 0, &mut alt)
+        .expect("读取命名数据流失败");
+    assert_eq!(read, 4);
+    assert_eq!(&alt, b"ADS!");
 }
